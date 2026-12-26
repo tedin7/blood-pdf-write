@@ -3,7 +3,7 @@
 /// Pure Blood: `caps: []`, zero `unsafe`, zero FFI.
 Package {
     name: "pdf_write"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "src"
     caps: []
 }

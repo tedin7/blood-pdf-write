@@ -411,6 +411,33 @@ priv fn copy_slice(src: [u8]) -> Vec<u8> {
     v
 }
 
+priv fn derive_pdf_sip_key(src: [u8], domain: u64) -> std.crypto.SipKey {
+    let base: [u8; 16] = [
+        0x70, 0x64, 0x66, 0x5F, 0x74, 0x72, 0x61, 0x6E,
+        0x73, 0x66, 0x6F, 0x72, 0x6D, 0x6B, 0x65, 0x79,
+    ]
+    let bk = std.crypto.SipKey.from_bytes(base)
+    let len_buf = std.bytes.Bytes.with_capacity(16)
+    len_buf.push_u64_le(src.len())
+    len_buf.push_u64_le(domain)
+    let h0 = bk.hash13(len_buf.view_of())
+    let sample_n = if src.len() < 128 { src.len() } else { 128 }
+    let h1 = bk.hash13(src[0..sample_n])
+    if src.len() > 128 {
+        let tail_start = src.len() - 64
+        h0 = h0 ^ bk.hash13(src[tail_start..src.len()])
+    }
+    let kb = std.bytes.Bytes.with_capacity(16)
+    kb.push_u64_le(h0)
+    kb.push_u64_le(h1)
+    let kv = kb.view_of()
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        out[i] = kv[i]
+    }
+    std.crypto.SipKey.from_bytes(out)
+}
+
 /// Parses a PDF byte buffer into its header, latest indirect objects (preserving streams
 /// verbatim), and trailer dictionary.
 priv fn parse_raw_pdf(src: [u8]) -> ParsedRawPdf fails { Error } {
@@ -445,7 +472,7 @@ priv fn parse_raw_pdf(src: [u8]) -> ParsedRawPdf fails { Error } {
     let header = copy_slice(src[0..h_end])
 
     let objs: Vec<RawObj> = Vec.new()
-    let num_to_idx: Map<u64, u64> = Map.new()
+    let num_to_idx: std.SecureMap<u64, u64> = std.SecureMap.with_key(derive_pdf_sip_key(src, 0x5044_465F_4F42_4A53))
     let pos: u64 = h_end
     let xref_stream_trailer: Option<Vec<u8>> = .None
 
@@ -520,7 +547,7 @@ priv fn parse_raw_pdf(src: [u8]) -> ParsedRawPdf fails { Error } {
                                     stream_end: stream_rel_end,
                                 }
                                 // Keep latest revision when incremental updates redefine an object.
-                                if num_to_idx.lookup(obj_num) is .Some(existing_idx) {
+                                if num_to_idx.get_cloned(obj_num) is .Some(existing_idx) {
                                     objs[existing_idx] = obj
                                 } else {
                                     num_to_idx.insert(obj_num, objs.len())
@@ -656,19 +683,295 @@ priv fn emit_raw_pdf(parsed: ParsedRawPdf, drop_trailer_keys: [str], skip_nums: 
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Losslessly updates `/MediaBox` and `/CropBox` on every `/Type /Page` object in `pdf_bytes`
-/// without rasterizing vector graphics, fonts, or barcodes.
-pub fn crop_pdf_mediabox_lossless(
+/// Extracts the ordered `(obj_num, gen)` indirect references inside a dictionary's `/Kids [...]` array.
+priv fn find_kids_refs(dict: [u8]) -> Option<Vec<(u64, u64)>> {
+    let p = skip_pdf_ws(dict, 0)
+    if p + 1 >= dict.len() || dict[p] != '<' || dict[p + 1] != '<' { return .None }
+    p += 2
+    let n = dict.len()
+    while p < n {
+        p = skip_pdf_ws(dict, p)
+        if p + 1 < n && dict[p] == '>' && dict[p + 1] == '>' { return .None }
+        if p >= n || dict[p] != '/' { return .None }
+        let ke = skip_name(dict, p)
+        let val_start = skip_pdf_ws(dict, ke)
+        let val_end = skip_pdf_value(dict, val_start, 1) catch { Error.InvalidPdf { .. } | Error.LimitExceeded { .. } | Error.InvalidInput { .. } | Error.EmptyDocument | Error.NoActivePage => return .None }
+        if ke - p == 5 && starts_at(dict, p, b"/Kids") {
+            if val_start >= n || dict[val_start] != '[' { return .None }
+            let kids: Vec<(u64, u64)> = Vec.new()
+            let ap = val_start + 1
+            while ap < val_end {
+                ap = skip_pdf_ws(dict, ap)
+                if ap >= val_end || dict[ap] == ']' {
+                    return .Some(kids)
+                }
+                let Some((obj_num, e1)) = parse_u64_at(dict, ap) else { return .None }
+                let p2 = skip_pdf_ws(dict, e1)
+                let Some((gen, e2)) = parse_u64_at(dict, p2) else { return .None }
+                let p3 = skip_pdf_ws(dict, e2)
+                if p3 >= val_end || dict[p3] != 'R' { return .None }
+                kids.push((obj_num, gen))
+                ap = p3 + 1
+            }
+            return .None
+        }
+        p = val_end
+    }
+    .None
+}
+
+priv fn count_leaf_pages(
+    objs: [RawObj],
+    num_to_idx: std.SecureMap<u64, u64>,
+    node_num: u64,
+    depth: u64,
+) -> u64 {
+    if depth > MAX_DEPTH { return 0 }
+    let Some(idx) = num_to_idx.get_cloned(node_num) else { return 0 }
+    let obj = objs[idx]
+    if obj.is_stream || obj.dict_end <= obj.dict_start { return 0 }
+    let dslice = obj.body[obj.dict_start..obj.dict_end]
+    if dict_top_name_eq(dslice, b"/Type", b"/Page") {
+        return 1
+    }
+    if dict_top_name_eq(dslice, b"/Type", b"/Pages") {
+        let Some(kids) = find_kids_refs(dslice) else { return 0 }
+        let total: u64 = 0
+        for kid in kids.view_of() {
+            total += count_leaf_pages(objs, num_to_idx, kid.0, depth + 1)
+        }
+        return total
+    }
+    0
+}
+
+priv fn collect_subtree_objs(
+    objs: [RawObj],
+    num_to_idx: std.SecureMap<u64, u64>,
+    node_num: u64,
+    depth: u64,
+    mut skip_nums: Vec<u64>,
+    mut dropped_pages: Vec<u64>,
+) {
+    if depth > MAX_DEPTH { return }
+    let Some(idx) = num_to_idx.get_cloned(node_num) else { return }
+    let obj = objs[idx]
+    if obj.is_stream || obj.dict_end <= obj.dict_start { return }
+    let dslice = obj.body[obj.dict_start..obj.dict_end]
+    skip_nums.push(node_num)
+    if dict_top_name_eq(dslice, b"/Type", b"/Page") {
+        dropped_pages.push(node_num)
+        return
+    }
+    if dict_top_name_eq(dslice, b"/Type", b"/Pages") {
+        if find_kids_refs(dslice) is .Some(kids) {
+            for kid in kids.view_of() {
+                collect_subtree_objs(objs, num_to_idx, kid.0, depth + 1, mut skip_nums, mut dropped_pages)
+            }
+        }
+    }
+}
+
+priv fn rewrite_pages_kids_and_count(
+    mut obj: RawObj,
+    kids: [(u64, u64)],
+    new_count: u64,
+) fails { Error } {
+    let dslice = obj.body[obj.dict_start..obj.dict_end]
+    let extra = std.bytes.Bytes.with_capacity(kids.len() * 12 + 32)
+    extra.push_str("/Kids [")
+    for ki in 0..kids.len() {
+        if ki > 0 { extra.push_byte(' ') }
+        extra.push_u64(kids[ki].0)
+        extra.push_byte(' ')
+        extra.push_u64(kids[ki].1)
+        extra.push_str(" R")
+    }
+    extra.push_str("] /Count ")
+    extra.push_u64(new_count)
+    let new_dict = rewrite_top_dict(dslice, ["/Kids", "/Count"], extra.view_of())?
+    let tail = copy_slice(obj.body[obj.dict_end..obj.body.len()])
+    let merged = std.bytes.Bytes.with_capacity(new_dict.len() + tail.len())
+    merged.push_bytes(new_dict.view_of())
+    merged.push_bytes(tail.view_of())
+    obj.body = std.bytes.Bytes.into_vec(move merged)
+    obj.dict_start = 0
+    obj.dict_end = new_dict.len()
+}
+
+priv fn drop_last_leaf_from_pages(
+    mut parsed: ParsedRawPdf,
+    num_to_idx: std.SecureMap<u64, u64>,
+    node_num: u64,
+    depth: u64,
+    mut skip_nums: Vec<u64>,
+    mut dropped_pages: Vec<u64>,
+) -> bool fails { Error } {
+    if depth > MAX_DEPTH { return false }
+    let Some(idx) = num_to_idx.get_cloned(node_num) else { return false }
+    if parsed.objs[idx].is_stream || parsed.objs[idx].dict_end <= parsed.objs[idx].dict_start {
+        return false
+    }
+    let dslice = parsed.objs[idx].body[parsed.objs[idx].dict_start..parsed.objs[idx].dict_end]
+    if !dict_top_name_eq(dslice, b"/Type", b"/Pages") { return false }
+    let Some(kids) = find_kids_refs(dslice) else { return false }
+    if kids.len() == 0 { return false }
+
+    // Find the last kid that contains at least 1 leaf page.
+    let target_pos: Option<u64> = .None
+    let ki = kids.len()
+    while ki > 0 {
+        ki -= 1
+        let cnt = count_leaf_pages(parsed.objs.view_of(), num_to_idx, kids[ki].0, depth + 1)
+        if cnt > 0 {
+            target_pos = .Some(ki)
+            break
+        }
+    }
+    let Some(tpos) = target_pos else { return false }
+    let target_num = kids[tpos].0
+    let target_count = count_leaf_pages(parsed.objs.view_of(), num_to_idx, target_num, depth + 1)
+
+    if target_count >= 2 {
+        let dropped = drop_last_leaf_from_pages(
+            mut parsed,
+            num_to_idx,
+            target_num,
+            depth + 1,
+            mut skip_nums,
+            mut dropped_pages,
+        )?
+        if dropped {
+            let new_count = count_leaf_pages(parsed.objs.view_of(), num_to_idx, node_num, depth)
+            rewrite_pages_kids_and_count(mut parsed.objs[idx], kids.view_of(), new_count)?
+        }
+        return dropped
+    }
+
+    // Target kid holds exactly 1 leaf page: remove it from `/Kids` and skip its objects.
+    collect_subtree_objs(
+        parsed.objs.view_of(),
+        num_to_idx,
+        target_num,
+        depth + 1,
+        mut skip_nums,
+        mut dropped_pages,
+    )
+    let new_kids: Vec<(u64, u64)> = Vec.with_capacity(kids.len() - 1)
+    for j in 0..kids.len() {
+        if j != tpos {
+            new_kids.push(kids[j])
+        }
+    }
+    let new_count = count_leaf_pages(parsed.objs.view_of(), num_to_idx, node_num, depth)
+    // Subtract target_count because target_num is still in parsed.objs while counting.
+    let updated_count = if new_count > 0 { new_count - 1 } else { 0 }
+    rewrite_pages_kids_and_count(mut parsed.objs[idx], new_kids.view_of(), updated_count)?
+    true
+}
+
+priv fn u64_in_slice(items: [u64], target: u64) -> bool {
+    for v in items {
+        if v == target { return true }
+    }
+    false
+}
+
+priv fn find_root_pages_num(parsed: ParsedRawPdf) -> Option<u64> {
+    for i in 0..parsed.objs.len() {
+        let obj = parsed.objs[i]
+        if !obj.is_stream && obj.dict_end > obj.dict_start {
+            let dslice = obj.body[obj.dict_start..obj.dict_end]
+            if dict_top_name_eq(dslice, b"/Type", b"/Catalog") {
+                if find_indirect_ref_in_dict(dslice, b"/Pages") is .Some(pnum) {
+                    return .Some(pnum)
+                }
+            }
+        }
+    }
+    for i in 0..parsed.objs.len() {
+        let obj = parsed.objs[i]
+        if !obj.is_stream && obj.dict_end > obj.dict_start {
+            let dslice = obj.body[obj.dict_start..obj.dict_end]
+            if dict_top_name_eq(dslice, b"/Type", b"/Pages") && !dict_has_key(dslice, b"/Parent") {
+                return .Some(obj.num)
+            }
+        }
+    }
+    .None
+}
+
+/// Losslessly updates `/MediaBox` and `/CropBox` on every live `/Type /Page` object in
+/// `pdf_bytes`, optionally sets `/Rotate` (`0` leaves it unchanged; `90`, `180`, or `270`
+/// rewrites it), and optionally drops the trailing page when the document has 2+ pages
+/// (useful for Vinted/shipping-label PDFs that append a receipt page).
+pub fn crop_pdf_mediabox_with_options(
     pdf_bytes: [u8],
     x0: f64,
     y0: f64,
     x1: f64,
     y1: f64,
+    rotate_deg: i32,
+    drop_last_page_if_multi: bool,
 ) -> Vec<u8> fails { Error } {
     if !is_finite(x0) || !is_finite(y0) || !is_finite(x1) || !is_finite(y1) || x1 <= x0 || y1 <= y0 {
         fail .InvalidInput { msg: "crop box coordinates must be finite with x1 > x0 and y1 > y0" }
     }
+    if rotate_deg != 0 && rotate_deg != 90 && rotate_deg != 180 && rotate_deg != 270 {
+        fail .InvalidInput { msg: "rotate_deg must be 0, 90, 180, or 270" }
+    }
     let parsed = parse_raw_pdf(pdf_bytes)?
+    let skip_nums: Vec<u64> = Vec.new()
+
+    if drop_last_page_if_multi {
+        if find_root_pages_num(parsed) is .Some(root_pages_num) {
+            let num_to_idx: std.SecureMap<u64, u64> = std.SecureMap.with_key(
+                derive_pdf_sip_key(pdf_bytes, 0x4452_4F50_5041_4745)
+            )
+            for i in 0..parsed.objs.len() {
+                num_to_idx.insert(parsed.objs[i].num, i)
+            }
+            let total_pages = count_leaf_pages(parsed.objs.view_of(), num_to_idx, root_pages_num, 0)
+            if total_pages >= 2 {
+                let dropped_pages: Vec<u64> = Vec.new()
+                let _ = drop_last_leaf_from_pages(
+                    mut parsed,
+                    num_to_idx,
+                    root_pages_num,
+                    0,
+                    mut skip_nums,
+                    mut dropped_pages,
+                )?
+                // Drop a trailing page's single /Contents stream when no live page shares it.
+                for dp_num in dropped_pages.view_of() {
+                    if num_to_idx.get_cloned(dp_num) is .Some(dp_idx) {
+                        let dp_obj = parsed.objs[dp_idx]
+                        if !dp_obj.is_stream && dp_obj.dict_end > dp_obj.dict_start {
+                            let dp_dict = dp_obj.body[dp_obj.dict_start..dp_obj.dict_end]
+                            if find_indirect_ref_in_dict(dp_dict, b"/Contents") is .Some(cnum) {
+                                let shared = false
+                                for j in 0..parsed.objs.len() {
+                                    let other = parsed.objs[j]
+                                    if !u64_in_slice(skip_nums.view_of(), other.num) && !other.is_stream && other.dict_end > other.dict_start {
+                                        let odict = other.body[other.dict_start..other.dict_end]
+                                        if dict_top_name_eq(odict, b"/Type", b"/Page") {
+                                            if find_indirect_ref_in_dict(odict, b"/Contents") is .Some(ocnum) {
+                                                if ocnum == cnum { shared = true }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !shared && !u64_in_slice(skip_nums.view_of(), cnum) {
+                                    skip_nums.push(cnum)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let box_bytes = std.bytes.Bytes.new()
     box_bytes.push_str("/MediaBox [")
     push_f64(mut box_bytes, x0)
@@ -687,18 +990,30 @@ pub fn crop_pdf_mediabox_lossless(
     box_bytes.push_byte(' ')
     push_f64(mut box_bytes, y1)
     box_bytes.push_byte(']')
+    if rotate_deg != 0 {
+        box_bytes.push_str(" /Rotate ")
+        box_bytes.push_i64(rotate_deg.to_i64())
+    }
 
     let modified_pages: u64 = 0
     for i in 0..parsed.objs.len() {
         let obj = parsed.objs[i]
-        if !obj.is_stream && obj.dict_end > obj.dict_start {
+        if !u64_in_slice(skip_nums.view_of(), obj.num) && !obj.is_stream && obj.dict_end > obj.dict_start {
             let dslice = obj.body[obj.dict_start..obj.dict_end]
             if dict_top_name_eq(dslice, b"/Type", b"/Page") {
-                let new_dict = rewrite_top_dict(
-                    dslice,
-                    ["/MediaBox", "/CropBox"],
-                    box_bytes.view_of(),
-                )?
+                let new_dict = if rotate_deg != 0 {
+                    rewrite_top_dict(
+                        dslice,
+                        ["/MediaBox", "/CropBox", "/Rotate"],
+                        box_bytes.view_of(),
+                    )?
+                } else {
+                    rewrite_top_dict(
+                        dslice,
+                        ["/MediaBox", "/CropBox"],
+                        box_bytes.view_of(),
+                    )?
+                }
                 let tail = copy_slice(obj.body[obj.dict_end..obj.body.len()])
                 let merged = std.bytes.Bytes.with_capacity(new_dict.len() + tail.len())
                 merged.push_bytes(new_dict.view_of())
@@ -715,8 +1030,19 @@ pub fn crop_pdf_mediabox_lossless(
     }
 
     let drop_trailer = ["/Size", "/Prev", "/XRefStm", "/Type", "/W", "/Index", "/Length", "/Filter", "/DecodeParms"]
-    let empty_skips: [u64; 0] = []
-    emit_raw_pdf(parsed, drop_trailer, empty_skips)?
+    emit_raw_pdf(parsed, drop_trailer, skip_nums.view_of())?
+}
+
+/// Losslessly updates `/MediaBox` and `/CropBox` on every `/Type /Page` object in `pdf_bytes`
+/// without rasterizing vector graphics, fonts, or barcodes.
+pub fn crop_pdf_mediabox_lossless(
+    pdf_bytes: [u8],
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) -> Vec<u8> fails { Error } {
+    crop_pdf_mediabox_with_options(pdf_bytes, x0, y0, x1, y1, 0, false)?
 }
 
 /// Strips `/Author`, `/Creator`, `/Producer`, `/Title`, `/Subject`, and `/Keywords` from

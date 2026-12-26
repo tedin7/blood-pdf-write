@@ -432,3 +432,189 @@ test "crop_pdf_mediabox_lossless handles inherited MediaBox and incremental upda
     assert bytes_contain(cb, b"q Q")
     assert !bytes_contain(cb, b"/Prev")
 }
+
+test "image_count and draw_image_ref reuse embedded XObject without duplicating stream" {
+    let doc = pdf_write.PdfDoc.new()
+    assert pdf_write.image_count(doc) == 0
+    pdf_write.add_a4_page(mut doc)?
+    let jpg = minimal_jpeg()
+    pdf_write.embed_jpeg(mut doc, 40.0, 500.0, 60.0, 40.0, jpg.view_of(), 1, 1)?
+    assert pdf_write.image_count(doc) == 1
+
+    pdf_write.add_a4_page(mut doc)?
+    pdf_write.draw_image_ref(mut doc, 0, 80.0, 600.0, 120.0, 80.0)?
+    assert pdf_write.image_count(doc) == 1
+
+    // Out-of-bounds image index fails.
+    let oob_err = false
+    pdf_write.draw_image_ref(mut doc, 5, 10.0, 10.0, 20.0, 20.0) catch {
+        pdf_write.Error.InvalidInput { .. } => { oob_err = true },
+        e => fail e,
+    }
+    assert oob_err
+
+    // Zero width fails.
+    let zero_w = false
+    pdf_write.draw_image_ref(mut doc, 0, 10.0, 10.0, 0.0, 20.0) catch {
+        pdf_write.Error.InvalidInput { .. } => { zero_w = true },
+        e => fail e,
+    }
+    assert zero_w
+
+    let out = pdf_write.to_bytes(doc)?
+    let bs = out.view_of()
+    // Exactly one image XObject stream (`/Subtype /Image`), referenced twice (`/Im0 6 0 R`).
+    assert bytes_contain(bs, b"6 0 obj\n<< /Type /XObject /Subtype /Image")
+    assert !bytes_contain(bs, b"7 0 obj\n<< /Type /XObject /Subtype /Image")
+    assert bytes_contain(bs, b"/Im0 6 0 R")
+    assert bytes_contain(bs, b"120 0 0 80 80 600 cm /Im0 Do")
+}
+
+test "crop_pdf_mediabox_with_options sets /Rotate 90 and drops trailing receipt page on multi-page PDF" {
+    let doc = pdf_write.PdfDoc.new()
+    pdf_write.add_a4_page(mut doc)?
+    pdf_write.draw_text(mut doc, 20.0, 780.0, 12.0, .HelveticaBold, "LABEL-PAGE-1")?
+    pdf_write.add_a4_page(mut doc)?
+    pdf_write.draw_text(mut doc, 20.0, 780.0, 12.0, .Helvetica, "RECEIPT-PAGE-2")?
+    let two_page = pdf_write.to_bytes(doc)?
+    assert bytes_contain(two_page.view_of(), b"/Count 2")
+    assert bytes_contain(two_page.view_of(), b"RECEIPT-PAGE-2")
+
+    // Crop + /Rotate 90 + drop trailing receipt page.
+    let label_only = pdf_write.crop_pdf_mediabox_with_options(
+        two_page.view_of(),
+        0.0,
+        416.69,
+        283.46,
+        841.89,
+        90,
+        true,
+    )?
+    let lb = label_only.view_of()
+    assert bytes_contain(lb, b"/MediaBox [0 416.69 283.46 841.89]")
+    assert bytes_contain(lb, b"/CropBox [0 416.69 283.46 841.89]")
+    assert bytes_contain(lb, b"/Rotate 90")
+    assert bytes_contain(lb, b"/Count 1")
+    assert bytes_contain(lb, b"LABEL-PAGE-1")
+    assert !bytes_contain(lb, b"RECEIPT-PAGE-2")
+
+    // Re-running with drop_last_page_if_multi=true on a 1-page PDF keeps the single page.
+    let still_one = pdf_write.crop_pdf_mediabox_with_options(
+        label_only.view_of(),
+        0.0,
+        0.0,
+        283.46,
+        425.20,
+        180,
+        true,
+    )?
+    let sb = still_one.view_of()
+    assert bytes_contain(sb, b"/Count 1")
+    assert bytes_contain(sb, b"/Rotate 180")
+    assert !bytes_contain(sb, b"/Rotate 90")
+    assert bytes_contain(sb, b"LABEL-PAGE-1")
+
+    // Invalid rotation angle is rejected.
+    let bad_rot = try {
+        let _ = pdf_write.crop_pdf_mediabox_with_options(two_page.view_of(), 0.0, 0.0, 100.0, 100.0, 45, false)?
+        false
+    } catch {
+        pdf_write.Error.InvalidInput { .. } => true,
+        e => fail e,
+    }
+    assert bad_rot
+}
+
+test "crop_pdf_mediabox_with_options drops trailing page across nested /Pages tree and leaves Rotate untouched when 0" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("%PDF-1.7\n")
+    let o1 = raw.len()
+    raw.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let o2 = raw.len()
+    raw.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n")
+    let o3 = raw.len()
+    raw.push_str("3 0 obj\n<< /Type /Pages /Parent 2 0 R /Kids [5 0 R] /Count 1 >>\nendobj\n")
+    let o4 = raw.len()
+    raw.push_str("4 0 obj\n<< /Type /Pages /Parent 2 0 R /Kids [6 0 R] /Count 1 >>\nendobj\n")
+    let o5 = raw.len()
+    raw.push_str("5 0 obj\n<< /Type /Page /Parent 3 0 R /Rotate 270 /MediaBox [0 0 595 842] /Contents 7 0 R >>\nendobj\n")
+    let o6 = raw.len()
+    raw.push_str("6 0 obj\n<< /Type /Page /Parent 4 0 R /MediaBox [0 0 595 842] /Contents 8 0 R >>\nendobj\n")
+    let o7 = raw.len()
+    raw.push_str("7 0 obj\n<< /Length 12 >>\nstream\nBT (KEEP) Tj\nendstream\nendobj\n")
+    let o8 = raw.len()
+    raw.push_str("8 0 obj\n<< /Length 12 >>\nstream\nBT (DROP) Tj\nendstream\nendobj\n")
+    let xref_off = raw.len()
+    raw.push_str("xref\n0 9\n0000000000 65535 f \n")
+    pdf_write.push_u64_padded10(mut raw, o1); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o2); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o3); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o4); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o5); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o6); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o7); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o8); raw.push_str(" 00000 n \n")
+    raw.push_str("trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n")
+    raw.push_u64(xref_off)
+    raw.push_str("\n%%EOF\n")
+
+    let res = pdf_write.crop_pdf_mediabox_with_options(raw.view_of(), 0.0, 0.0, 283.46, 425.20, 0, true)?
+    let rb = res.view_of()
+    assert bytes_contain(rb, b"/Count 1")
+    assert bytes_contain(rb, b"/Rotate 270")
+    assert bytes_contain(rb, b"KEEP")
+    assert !bytes_contain(rb, b"DROP")
+    assert bytes_contain(rb, b"/Kids [3 0 R]")
+}
+
+test "SecureMap-backed transform and tounicode handle many distinct keys deterministically" {
+    // 150-object PDF with duplicate/updated object numbers exercises SecureMap object indexing.
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("%PDF-1.7\n")
+    let offsets: Vec<u64> = Vec.new()
+    offsets.push(0)
+    offsets.push(raw.len())
+    raw.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    offsets.push(raw.len())
+    raw.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    offsets.push(raw.len())
+    raw.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>\nendobj\n")
+    offsets.push(raw.len())
+    raw.push_str("4 0 obj\n<< /Length 2 >>\nstream\nq\nendstream\nendobj\n")
+    for obj_id in 5..151 {
+        offsets.push(raw.len())
+        raw.push_u64(obj_id)
+        raw.push_str(" 0 obj\n<< /Note (v1-")
+        raw.push_u64(obj_id)
+        raw.push_str(") >>\nendobj\n")
+    }
+    // Redefine object 42 and 150 incrementally.
+    raw.push_str("42 0 obj\n<< /Note (v2-42) >>\nendobj\n")
+    raw.push_str("150 0 obj\n<< /Note (v2-150) >>\nendobj\n")
+    let xref_off = raw.len()
+    raw.push_str("xref\n0 151\n0000000000 65535 f \n")
+    for id in 1..151 {
+        pdf_write.push_u64_padded10(mut raw, offsets[id])
+        raw.push_str(" 00000 n \n")
+    }
+    raw.push_str("trailer\n<< /Size 151 /Root 1 0 R >>\nstartxref\n")
+    raw.push_u64(xref_off)
+    raw.push_str("\n%%EOF\n")
+
+    let out1 = pdf_write.crop_pdf_mediabox_lossless(raw.view_of(), 0.0, 0.0, 283.46, 425.20)?
+    let out2 = pdf_write.crop_pdf_mediabox_lossless(raw.view_of(), 0.0, 0.0, 283.46, 425.20)?
+    assert out1.len() == out2.len()
+    assert bytes_contain(out1.view_of(), b"v2-42")
+    assert !bytes_contain(out1.view_of(), b"v1-42")
+    assert bytes_contain(out1.view_of(), b"v2-150")
+    assert !bytes_contain(out1.view_of(), b"v1-150")
+
+    // Large bfrange (>256 entries) exercises SecureMap insertion and lookup in ToUnicodeCMap.
+    let cmap_txt = "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfrange\n<0100> <02FF> <0020>\nendbfrange\n"
+    let cmap_bytes = std.bytes.of_str(cmap_txt)
+    let cmap = pdf_write.parse_tounicode_cmap(cmap_bytes.view_of())?
+    assert pdf_write.cmap_entry_count(cmap) == 512
+    assert pdf_write.cmap_lookup(cmap, 0x0100) == .Some(" ")
+    assert pdf_write.cmap_lookup(cmap, 0x0121) == .Some("A")
+    assert pdf_write.cmap_lookup(cmap, 0x02FF) == .Some("\u{021F}")
+}

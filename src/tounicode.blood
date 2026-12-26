@@ -3,8 +3,34 @@ namespace pdf_write
 
 /// Lookup table built from a PDF `/ToUnicode` CMap stream.
 pub struct ToUnicodeCMap {
-    priv entries: Map<u64, str>,
+    priv entries: std.SecureMap<u64, str>,
     priv code_lengths: Vec<u64>,
+}
+
+priv fn derive_cmap_sip_key(src: [u8]) -> std.crypto.SipKey {
+    let base: [u8; 16] = [
+        0x70, 0x64, 0x66, 0x5F, 0x63, 0x6D, 0x61, 0x70,
+        0x5F, 0x73, 0x69, 0x70, 0x6B, 0x65, 0x79, 0x31,
+    ]
+    let bk = std.crypto.SipKey.from_bytes(base)
+    let len_buf = std.bytes.Bytes.with_capacity(8)
+    len_buf.push_u64_le(src.len())
+    let h0 = bk.hash13(len_buf.view_of())
+    let sample_n = if src.len() < 128 { src.len() } else { 128 }
+    let h1 = bk.hash13(src[0..sample_n])
+    if src.len() > 128 {
+        let tail_start = src.len() - 64
+        h0 = h0 ^ bk.hash13(src[tail_start..src.len()])
+    }
+    let kb = std.bytes.Bytes.with_capacity(16)
+    kb.push_u64_le(h0)
+    kb.push_u64_le(h1)
+    let kv = kb.view_of()
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        out[i] = kv[i]
+    }
+    std.crypto.SipKey.from_bytes(out)
 }
 
 /// Returns the number of character mappings stored in `cmap`.
@@ -18,21 +44,21 @@ priv fn cmap_key(byte_len: u64, code: u32) -> u64 {
 
 /// Looks up a decoded UTF-8 string for a character code of exact `byte_len` (1..=4).
 pub fn cmap_lookup_len(cmap: ToUnicodeCMap, code: u32, byte_len: u64) -> Option<str> {
-    cmap.entries.lookup(cmap_key(byte_len, code))
+    cmap.entries.get_cloned(cmap_key(byte_len, code))
 }
 
 /// Looks up a decoded UTF-8 string for `code`, trying known codespace byte lengths
 /// from longest to shortest (falling back to 2-byte then 1-byte).
 pub fn cmap_lookup(cmap: ToUnicodeCMap, code: u32) -> Option<str> {
     for bl in cmap.code_lengths.view_of() {
-        if cmap.entries.lookup(cmap_key(bl, code)) is .Some(s) {
+        if cmap.entries.get_cloned(cmap_key(bl, code)) is .Some(s) {
             return .Some(s)
         }
     }
-    if cmap.entries.lookup(cmap_key(2, code)) is .Some(s) {
+    if cmap.entries.get_cloned(cmap_key(2, code)) is .Some(s) {
         return .Some(s)
     }
-    cmap.entries.lookup(cmap_key(1, code))
+    cmap.entries.get_cloned(cmap_key(1, code))
 }
 
 priv fn hex_nibble(b: u8) -> Option<u8> {
@@ -210,7 +236,7 @@ pub fn parse_tounicode_cmap(cmap_bytes: [u8]) -> ToUnicodeCMap fails { Error } {
     if cmap_bytes.len() > MAX_CMAP_BYTES {
         fail .LimitExceeded { what: "ToUnicode CMap size" }
     }
-    let entries: Map<u64, str> = Map.new()
+    let entries: std.SecureMap<u64, str> = std.SecureMap.with_key(derive_cmap_sip_key(cmap_bytes))
     let code_lengths: Vec<u64> = Vec.new()
     let pos: u64 = 0
     let n = cmap_bytes.len()
@@ -354,7 +380,7 @@ pub fn decode_bytes(cmap: ToUnicodeCMap, raw: [u8]) -> str {
                 for k in 0..bl {
                     code = (code << 8) | raw[i + k].to_u32()
                 }
-                if cmap.entries.lookup(cmap_key(bl, code)) is .Some(s) {
+                if cmap.entries.get_view(cmap_key(bl, code)) is .Some(s) {
                     out.push_str(s)
                     i += bl
                     matched = true

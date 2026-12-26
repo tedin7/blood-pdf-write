@@ -361,6 +361,30 @@ priv fn push_image_draw(mut doc: PdfDoc, img_idx: u64, x: f64, y: f64, w: f64, h
     doc.pages[idx].stream.push_str(" Do Q\n")
 }
 
+/// Returns the number of embedded image XObjects registered in the document.
+pub fn image_count(doc: PdfDoc) -> u64 {
+    doc.images.len()
+}
+
+/// Draws an already-embedded image XObject (`img_idx` in `0..image_count(doc)`) onto the active
+/// page without duplicating its encoded byte stream.
+pub fn draw_image_ref(
+    mut doc: PdfDoc,
+    img_idx: u64,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) fails { Error } {
+    if !is_finite(x) || !is_finite(y) || !is_finite(w) || !is_finite(h) || w <= 0.0 || h <= 0.0 {
+        fail .InvalidInput { msg: "image placement must be finite and dimensions positive" }
+    }
+    if img_idx >= doc.images.len() {
+        fail .InvalidInput { msg: "image index out of bounds" }
+    }
+    push_image_draw(mut doc, img_idx, x, y, w, h)?
+}
+
 /// Embeds raw JPEG bytes directly as a `/DCTDecode` `/DeviceRGB` XObject (zero re-encoding).
 pub fn embed_jpeg(
     mut doc: PdfDoc,
