@@ -11,7 +11,7 @@ An optional WebAssembly/C-ABI wrapper package lives under [`wasm/`](wasm/) (`was
 ## Install
 
 ```sh
-blood pkg add github:tedin7/blood-pdf-write@v0.1.0
+blood pkg add github:tedin7/blood-pdf-write@v0.1.1 --name pdf_write
 ```
 
 Or in `package.blood`:
