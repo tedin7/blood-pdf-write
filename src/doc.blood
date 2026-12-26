@@ -1,0 +1,590 @@
+/// Pure-Blood PDF 1.7 vector document builder and deterministic serializer.
+namespace pdf_write
+
+struct PdfImage {
+    priv is_jpeg: bool,
+    priv px_w: u32,
+    priv px_h: u32,
+    priv data: Vec<u8>,
+}
+
+struct PageContent {
+    priv width: f64,
+    priv height: f64,
+    priv stream: std.bytes.Bytes,
+    priv image_refs: Vec<u64>,
+}
+
+/// Mutable builder for multi-page vector PDF 1.7 documents.
+pub struct PdfDoc {
+    priv pages: Vec<PageContent>,
+    priv active_page: Option<u64>,
+    priv images: Vec<PdfImage>,
+    priv title: Option<str>,
+    priv author: Option<str>,
+    priv subject: Option<str>,
+    priv creator: Option<str>,
+}
+
+/// Creates an empty `PdfDoc` with no pages and no metadata.
+pub fn PdfDoc.new() -> PdfDoc {
+    PdfDoc {
+        pages: Vec.new(),
+        active_page: .None,
+        images: Vec.new(),
+        title: .None,
+        author: .None,
+        subject: .None,
+        creator: .None,
+    }
+}
+
+/// Sets optional `/Title` in the output `/Info` dictionary.
+pub fn set_title(mut doc: PdfDoc, title: str) {
+    doc.title = .Some(title.clone())
+}
+
+/// Sets optional `/Author` in the output `/Info` dictionary.
+pub fn set_author(mut doc: PdfDoc, author: str) {
+    doc.author = .Some(author.clone())
+}
+
+/// Sets optional `/Subject` in the output `/Info` dictionary.
+pub fn set_subject(mut doc: PdfDoc, subject: str) {
+    doc.subject = .Some(subject.clone())
+}
+
+/// Sets optional `/Creator` in the output `/Info` dictionary.
+pub fn set_creator(mut doc: PdfDoc, creator: str) {
+    doc.creator = .Some(creator.clone())
+}
+
+/// Returns the number of pages added to the document.
+pub fn page_count(doc: PdfDoc) -> u64 {
+    doc.pages.len()
+}
+
+/// Adds a page with custom dimensions (in PDF points) and selects it as active.
+pub fn add_page(mut doc: PdfDoc, width: f64, height: f64) -> u64 fails { Error } {
+    if !is_finite(width) || !is_finite(height) || width <= 0.0 || height <= 0.0 {
+        fail .InvalidInput { msg: "page dimensions must be positive finite numbers" }
+    }
+    if doc.pages.len() >= MAX_PAGES {
+        fail .LimitExceeded { what: "page count" }
+    }
+    let idx = doc.pages.len()
+    doc.pages.push(PageContent {
+        width,
+        height,
+        stream: std.bytes.Bytes.with_capacity(256),
+        image_refs: Vec.new(),
+    })
+    doc.active_page = .Some(idx)
+    idx
+}
+
+/// Adds an ISO A4 page (`595.28 x 841.89 pt`) and selects it as active.
+pub fn add_a4_page(mut doc: PdfDoc) -> u64 fails { Error } {
+    add_page(mut doc, A4_WIDTH, A4_HEIGHT)?
+}
+
+/// Adds an A6 / 100x150 mm thermal label page (`283.46 x 425.20 pt`) and selects it as active.
+pub fn add_a6_page(mut doc: PdfDoc) -> u64 fails { Error } {
+    add_page(mut doc, A6_WIDTH, A6_HEIGHT)?
+}
+
+/// Selects an existing 0-based page index as the active drawing target.
+pub fn set_active_page(mut doc: PdfDoc, idx: u64) fails { Error } {
+    if idx >= doc.pages.len() {
+        fail .InvalidInput { msg: "page index out of bounds" }
+    }
+    doc.active_page = .Some(idx)
+}
+
+priv fn active_page_index(doc: PdfDoc) -> u64 fails { Error } {
+    match doc.active_page {
+        .Some(idx) => {
+            if idx >= doc.pages.len() {
+                fail .NoActivePage
+            }
+            idx
+        },
+        .None => fail .NoActivePage,
+    }
+}
+
+/// Saves the current PDF graphics state (`q`) on the active page.
+pub fn save_state(mut doc: PdfDoc) fails { Error } {
+    let idx = active_page_index(doc)?
+    doc.pages[idx].stream.push_str("q\n")
+}
+
+/// Restores the PDF graphics state (`Q`) on the active page.
+pub fn restore_state(mut doc: PdfDoc) fails { Error } {
+    let idx = active_page_index(doc)?
+    doc.pages[idx].stream.push_str("Q\n")
+}
+
+/// Draws UTF-8 text (mapped to WinAnsiEncoding) in black at `(x, y)` in PDF points.
+pub fn draw_text(mut doc: PdfDoc, x: f64, y: f64, size: f64, font: Font, text: str) fails { Error } {
+    draw_text_color(mut doc, x, y, size, font, text, 0.0, 0.0, 0.0)?
+}
+
+/// Draws UTF-8 text (mapped to WinAnsiEncoding) with RGB color in `[0.0, 1.0]`.
+pub fn draw_text_color(
+    mut doc: PdfDoc,
+    x: f64,
+    y: f64,
+    size: f64,
+    font: Font,
+    text: str,
+    r: f64,
+    g: f64,
+    b: f64,
+) fails { Error } {
+    if !is_finite(x) || !is_finite(y) || !is_finite(size) || size <= 0.0 {
+        fail .InvalidInput { msg: "text coordinates must be finite and size positive" }
+    }
+    let idx = active_page_index(doc)?
+    doc.pages[idx].stream.push_str("q ")
+    push_f64(mut doc.pages[idx].stream, clamp01(r))
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, clamp01(g))
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, clamp01(b))
+    doc.pages[idx].stream.push_str(" rg BT ")
+    doc.pages[idx].stream.push_str(font_resource_name(font))
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, size)
+    doc.pages[idx].stream.push_str(" Tf 1 0 0 1 ")
+    push_f64(mut doc.pages[idx].stream, x)
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, y)
+    doc.pages[idx].stream.push_str(" Tm ")
+    push_pdf_literal_winansi(mut doc.pages[idx].stream, text)
+    doc.pages[idx].stream.push_str(" Tj ET Q\n")
+}
+
+/// Draws a stroked rectangle outline in black at `(x, y)` with width `w`, height `h`.
+pub fn draw_rect(mut doc: PdfDoc, x: f64, y: f64, w: f64, h: f64, stroke_width: f64) fails { Error } {
+    draw_rect_color(mut doc, x, y, w, h, stroke_width, 0.0, 0.0, 0.0)?
+}
+
+/// Draws a stroked rectangle outline with RGB stroke color in `[0.0, 1.0]`.
+pub fn draw_rect_color(
+    mut doc: PdfDoc,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    stroke_width: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+) fails { Error } {
+    if !is_finite(x) || !is_finite(y) || !is_finite(w) || !is_finite(h) || !is_finite(stroke_width) || stroke_width <= 0.0 {
+        fail .InvalidInput { msg: "rect parameters must be finite and stroke_width positive" }
+    }
+    let idx = active_page_index(doc)?
+    doc.pages[idx].stream.push_str("q ")
+    push_f64(mut doc.pages[idx].stream, stroke_width)
+    doc.pages[idx].stream.push_str(" w ")
+    push_f64(mut doc.pages[idx].stream, clamp01(r))
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, clamp01(g))
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, clamp01(b))
+    doc.pages[idx].stream.push_str(" RG ")
+    push_f64(mut doc.pages[idx].stream, x)
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, y)
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, w)
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, h)
+    doc.pages[idx].stream.push_str(" re S Q\n")
+}
+
+/// Draws a solid filled rectangle with RGB fill color in `[0.0, 1.0]`.
+pub fn fill_rect(mut doc: PdfDoc, x: f64, y: f64, w: f64, h: f64, r: f64, g: f64, b: f64) fails { Error } {
+    if !is_finite(x) || !is_finite(y) || !is_finite(w) || !is_finite(h) {
+        fail .InvalidInput { msg: "fill_rect coordinates must be finite" }
+    }
+    let idx = active_page_index(doc)?
+    doc.pages[idx].stream.push_str("q ")
+    push_f64(mut doc.pages[idx].stream, clamp01(r))
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, clamp01(g))
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, clamp01(b))
+    doc.pages[idx].stream.push_str(" rg ")
+    push_f64(mut doc.pages[idx].stream, x)
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, y)
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, w)
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, h)
+    doc.pages[idx].stream.push_str(" re f Q\n")
+}
+
+/// Draws a black line segment from `(x1, y1)` to `(x2, y2)`.
+pub fn draw_line(mut doc: PdfDoc, x1: f64, y1: f64, x2: f64, y2: f64, stroke_width: f64) fails { Error } {
+    draw_line_color(mut doc, x1, y1, x2, y2, stroke_width, 0.0, 0.0, 0.0)?
+}
+
+/// Draws a line segment from `(x1, y1)` to `(x2, y2)` with RGB stroke color in `[0.0, 1.0]`.
+pub fn draw_line_color(
+    mut doc: PdfDoc,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    stroke_width: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+) fails { Error } {
+    if !is_finite(x1) || !is_finite(y1) || !is_finite(x2) || !is_finite(y2) || !is_finite(stroke_width) || stroke_width <= 0.0 {
+        fail .InvalidInput { msg: "line coordinates must be finite and stroke_width positive" }
+    }
+    let idx = active_page_index(doc)?
+    doc.pages[idx].stream.push_str("q ")
+    push_f64(mut doc.pages[idx].stream, stroke_width)
+    doc.pages[idx].stream.push_str(" w ")
+    push_f64(mut doc.pages[idx].stream, clamp01(r))
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, clamp01(g))
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, clamp01(b))
+    doc.pages[idx].stream.push_str(" RG ")
+    push_f64(mut doc.pages[idx].stream, x1)
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, y1)
+    doc.pages[idx].stream.push_str(" m ")
+    push_f64(mut doc.pages[idx].stream, x2)
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, y2)
+    doc.pages[idx].stream.push_str(" l S Q\n")
+}
+
+/// Draws a bordered table with its top-left corner at `(x, y)` extending downward.
+/// `headers` must match `col_widths.len()`, and `cells` is a row-major flat slice whose
+/// length must be a multiple of `col_widths.len()`.
+pub fn draw_table(
+    mut doc: PdfDoc,
+    x: f64,
+    y: f64,
+    col_widths: [f64],
+    headers: [str],
+    cells: [str],
+    row_height: f64,
+    font_size: f64,
+) fails { Error } {
+    let ncols = col_widths.len()
+    if ncols == 0 {
+        fail .InvalidInput { msg: "table must have at least one column" }
+    }
+    if headers.len() != ncols {
+        fail .InvalidInput { msg: "headers length must match col_widths length" }
+    }
+    if cells.len() % ncols != 0 {
+        fail .InvalidInput { msg: "cells length must be a multiple of column count" }
+    }
+    if cells.len() > MAX_TABLE_CELLS {
+        fail .LimitExceeded { what: "table cells" }
+    }
+    if !is_finite(x) || !is_finite(y) || !is_finite(row_height) || row_height <= 0.0 || !is_finite(font_size) || font_size <= 0.0 {
+        fail .InvalidInput { msg: "table geometry must be finite and positive" }
+    }
+    let total_w = 0.0
+    for cw in col_widths {
+        if !is_finite(cw) || cw <= 0.0 {
+            fail .InvalidInput { msg: "column width must be finite and positive" }
+        }
+        total_w = total_w + cw
+    }
+    let _ = active_page_index(doc)?
+    let pad_x = 4.0
+    let text_offset_y = (row_height - font_size) * 0.5 + font_size * 0.2
+
+    // Header row background + borders + bold text.
+    let hy = y - row_height
+    fill_rect(mut doc, x, hy, total_w, row_height, 0.90, 0.92, 0.95)?
+    draw_rect_color(mut doc, x, hy, total_w, row_height, 0.5, 0.25, 0.25, 0.25)?
+    let cx = x
+    for ci in 0..ncols {
+        let cw = col_widths[ci]
+        if ci > 0 {
+            draw_line_color(mut doc, cx, y, cx, hy, 0.5, 0.25, 0.25, 0.25)?
+        }
+        draw_text(mut doc, cx + pad_x, hy + text_offset_y, font_size, .HelveticaBold, headers[ci])?
+        cx = cx + cw
+    }
+
+    // Body rows.
+    let nrows = cells.len() / ncols
+    for ri in 0..nrows {
+        let ry_top = hy - (ri.to_f64() * row_height)
+        let ry_bot = ry_top - row_height
+        if ri % 2 == 1 {
+            fill_rect(mut doc, x, ry_bot, total_w, row_height, 0.97, 0.98, 0.99)?
+        }
+        draw_rect_color(mut doc, x, ry_bot, total_w, row_height, 0.5, 0.70, 0.70, 0.70)?
+        let bx = x
+        for ci in 0..ncols {
+            let cw = col_widths[ci]
+            if ci > 0 {
+                draw_line_color(mut doc, bx, ry_top, bx, ry_bot, 0.5, 0.75, 0.75, 0.75)?
+            }
+            let cell_text = cells[ri * ncols + ci]
+            draw_text(mut doc, bx + pad_x, ry_bot + text_offset_y, font_size, .Helvetica, cell_text)?
+            bx = bx + cw
+        }
+    }
+}
+
+priv fn push_image_draw(mut doc: PdfDoc, img_idx: u64, x: f64, y: f64, w: f64, h: f64) fails { Error } {
+    let idx = active_page_index(doc)?
+    let local_idx = doc.pages[idx].image_refs.len()
+    doc.pages[idx].image_refs.push(img_idx)
+    doc.pages[idx].stream.push_str("q ")
+    push_f64(mut doc.pages[idx].stream, w)
+    doc.pages[idx].stream.push_str(" 0 0 ")
+    push_f64(mut doc.pages[idx].stream, h)
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, x)
+    doc.pages[idx].stream.push_byte(' ')
+    push_f64(mut doc.pages[idx].stream, y)
+    doc.pages[idx].stream.push_str(" cm /Im")
+    doc.pages[idx].stream.push_u64(local_idx)
+    doc.pages[idx].stream.push_str(" Do Q\n")
+}
+
+/// Embeds raw JPEG bytes directly as a `/DCTDecode` `/DeviceRGB` XObject (zero re-encoding).
+pub fn embed_jpeg(
+    mut doc: PdfDoc,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    jpeg_bytes: [u8],
+    px_w: u32,
+    px_h: u32,
+) fails { Error } {
+    if !is_finite(x) || !is_finite(y) || !is_finite(w) || !is_finite(h) || w <= 0.0 || h <= 0.0 {
+        fail .InvalidInput { msg: "image placement must be finite and dimensions positive" }
+    }
+    if px_w == 0 || px_h == 0 || px_w > MAX_IMAGE_DIM || px_h > MAX_IMAGE_DIM {
+        fail .InvalidInput { msg: "invalid JPEG pixel dimensions" }
+    }
+    if jpeg_bytes.len() < 4 || jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
+        fail .InvalidInput { msg: "invalid JPEG header (expected FF D8 SOI marker)" }
+    }
+    if jpeg_bytes.len() > MAX_IMAGE_BYTES {
+        fail .LimitExceeded { what: "JPEG image size" }
+    }
+    let _ = active_page_index(doc)?
+    let data: Vec<u8> = Vec.with_capacity(jpeg_bytes.len())
+    for b in jpeg_bytes {
+        data.push(b)
+    }
+    let img_idx = doc.images.len()
+    doc.images.push(PdfImage { is_jpeg: true, px_w, px_h, data })
+    push_image_draw(mut doc, img_idx, x, y, w, h)?
+}
+
+/// Embeds raw 24-bit interleaved RGB pixels (`px_w * px_h * 3` bytes) as a `/DeviceRGB` XObject.
+pub fn embed_rgb_image(
+    mut doc: PdfDoc,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    rgb_bytes: [u8],
+    px_w: u32,
+    px_h: u32,
+) fails { Error } {
+    if !is_finite(x) || !is_finite(y) || !is_finite(w) || !is_finite(h) || w <= 0.0 || h <= 0.0 {
+        fail .InvalidInput { msg: "image placement must be finite and dimensions positive" }
+    }
+    if px_w == 0 || px_h == 0 || px_w > MAX_IMAGE_DIM || px_h > MAX_IMAGE_DIM {
+        fail .InvalidInput { msg: "invalid RGB pixel dimensions" }
+    }
+    let expected = px_w.to_u64() * px_h.to_u64() * 3
+    if expected > MAX_IMAGE_BYTES {
+        fail .LimitExceeded { what: "RGB image size" }
+    }
+    if rgb_bytes.len() != expected {
+        fail .InvalidInput { msg: "rgb_bytes length must equal px_w * px_h * 3" }
+    }
+    let _ = active_page_index(doc)?
+    let data: Vec<u8> = Vec.with_capacity(rgb_bytes.len())
+    for b in rgb_bytes {
+        data.push(b)
+    }
+    let img_idx = doc.images.len()
+    doc.images.push(PdfImage { is_jpeg: false, px_w, px_h, data })
+    push_image_draw(mut doc, img_idx, x, y, w, h)?
+}
+
+priv fn push_info_field(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_byte(' ')
+    out.push_str(key)
+    out.push_byte(' ')
+    push_pdf_literal_winansi(mut out, value)
+}
+
+/// Serializes the document deterministically into a valid PDF 1.7 byte vector with exact
+/// classic `xref` byte offsets, `/Root`, `/Pages`, and `%%EOF`.
+pub fn to_bytes(doc: PdfDoc) -> Vec<u8> fails { Error } {
+    if doc.pages.len() == 0 {
+        fail .EmptyDocument
+    }
+    let num_pages = doc.pages.len()
+    let num_images = doc.images.len()
+    let has_info = doc.title.is_some() || doc.author.is_some() || doc.subject.is_some() || doc.creator.is_some()
+
+    // Deterministic object IDs:
+    // 1: Catalog, 2: Pages, 3: Helvetica, 4: Helvetica-Bold, 5: Courier
+    // 6..(6+num_images): Image XObjects
+    // next: for each page, (content_id, page_id)
+    // optional last: Info dict
+    let first_img_id: u64 = 6
+    let first_page_pair_id: u64 = first_img_id + num_images
+    let info_id: u64 = first_page_pair_id + num_pages * 2
+    let total_objs: u64 = if has_info { info_id + 1 } else { info_id }
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let offsets: Vec<u64> = Vec.with_capacity(total_objs)
+    for _ in 0..total_objs {
+        offsets.push(0)
+    }
+
+    // Header with binary marker comment per PDF 1.7 spec §7.5.2.
+    out.push_str("%PDF-1.7\n")
+    out.push_bytes([0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A])
+
+    // 1: Catalog
+    offsets[1] = out.len()
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    // 2: Pages
+    offsets[2] = out.len()
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [")
+    for pi in 0..num_pages {
+        if pi > 0 { out.push_byte(' ') }
+        let page_obj_id = first_page_pair_id + pi * 2 + 1
+        out.push_u64(page_obj_id)
+        out.push_str(" 0 R")
+    }
+    out.push_str("] /Count ")
+    out.push_u64(num_pages)
+    out.push_str(" >>\nendobj\n")
+
+    // 3..5: Standard Type1 fonts with WinAnsiEncoding
+    offsets[3] = out.len()
+    out.push_str("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
+    offsets[4] = out.len()
+    out.push_str("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n")
+    offsets[5] = out.len()
+    out.push_str("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+    // Image XObjects
+    for ii in 0..num_images {
+        let obj_id = first_img_id + ii
+        offsets[obj_id] = out.len()
+        let img = doc.images[ii]
+        out.push_u64(obj_id)
+        out.push_str(" 0 obj\n<< /Type /XObject /Subtype /Image /Width ")
+        out.push_u64(img.px_w.to_u64())
+        out.push_str(" /Height ")
+        out.push_u64(img.px_h.to_u64())
+        out.push_str(" /ColorSpace /DeviceRGB /BitsPerComponent 8")
+        if img.is_jpeg {
+            out.push_str(" /Filter /DCTDecode")
+        }
+        out.push_str(" /Length ")
+        out.push_u64(img.data.len())
+        out.push_str(" >>\nstream\n")
+        out.push_bytes(img.data.view_of())
+        out.push_str("\nendstream\nendobj\n")
+    }
+
+    // Pages + content streams
+    for pi in 0..num_pages {
+        let content_id = first_page_pair_id + pi * 2
+        let page_id = content_id + 1
+        let page = doc.pages[pi]
+
+        offsets[content_id] = out.len()
+        out.push_u64(content_id)
+        out.push_str(" 0 obj\n<< /Length ")
+        out.push_u64(page.stream.len())
+        out.push_str(" >>\nstream\n")
+        out.push_bytes(page.stream.view_of())
+        out.push_str("endstream\nendobj\n")
+
+        offsets[page_id] = out.len()
+        out.push_u64(page_id)
+        out.push_str(" 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+        push_f64(mut out, page.width)
+        out.push_byte(' ')
+        push_f64(mut out, page.height)
+        out.push_str("] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >>")
+        if page.image_refs.len() > 0 {
+            out.push_str(" /XObject <<")
+            for li in 0..page.image_refs.len() {
+                let img_obj_id = first_img_id + page.image_refs[li]
+                out.push_str(" /Im")
+                out.push_u64(li)
+                out.push_byte(' ')
+                out.push_u64(img_obj_id)
+                out.push_str(" 0 R")
+            }
+            out.push_str(" >>")
+        }
+        out.push_str(" >> /Contents ")
+        out.push_u64(content_id)
+        out.push_str(" 0 R >>\nendobj\n")
+    }
+
+    // Optional Info dictionary
+    if has_info {
+        offsets[info_id] = out.len()
+        out.push_u64(info_id)
+        out.push_str(" 0 obj\n<<")
+        if doc.title is .Some(v) { push_info_field(mut out, "/Title", v) }
+        if doc.author is .Some(v) { push_info_field(mut out, "/Author", v) }
+        if doc.subject is .Some(v) { push_info_field(mut out, "/Subject", v) }
+        if doc.creator is .Some(v) { push_info_field(mut out, "/Creator", v) }
+        out.push_str(" >>\nendobj\n")
+    }
+
+    // Classic xref table (exact 20-byte entries)
+    let xref_offset = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(total_objs)
+    out.push_str("\n0000000000 65535 f \n")
+    for id in 1..total_objs {
+        push_u64_padded10(mut out, offsets[id])
+        out.push_str(" 00000 n \n")
+    }
+
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(total_objs)
+    out.push_str(" /Root 1 0 R")
+    if has_info {
+        out.push_str(" /Info ")
+        out.push_u64(info_id)
+        out.push_str(" 0 R")
+    }
+    out.push_str(" >>\nstartxref\n")
+    out.push_u64(xref_offset)
+    out.push_str("\n%%EOF\n")
+
+    if out.len() > MAX_PDF_BYTES {
+        fail .LimitExceeded { what: "output PDF size" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

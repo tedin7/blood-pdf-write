@@ -1,0 +1,100 @@
+/// Core types, page presets, safety limits, and error enum for `pdf_write`.
+namespace pdf_write
+
+/// Maximum PDF input/output size accepted by the library (128 MiB).
+pub const MAX_PDF_BYTES: u64 = 134_217_728
+/// Maximum number of pages allowed in a generated or rewritten document.
+pub const MAX_PAGES: u64 = 10_000
+/// Maximum number of indirect objects scanned when rewriting a PDF.
+pub const MAX_OBJECTS: u64 = 500_000
+/// Maximum nesting depth for PDF dictionaries, arrays, and literal strings.
+pub const MAX_DEPTH: u64 = 64
+/// Maximum raw image payload size (64 MiB).
+pub const MAX_IMAGE_BYTES: u64 = 67_108_864
+/// Maximum image width or height in pixels.
+pub const MAX_IMAGE_DIM: u32 = 32_768
+/// Maximum number of table cells in a single `draw_table` call.
+pub const MAX_TABLE_CELLS: u64 = 50_000
+/// Maximum ToUnicode CMap input size (4 MiB).
+pub const MAX_CMAP_BYTES: u64 = 4_194_304
+/// Maximum number of entries stored in a parsed `ToUnicodeCMap`.
+pub const MAX_CMAP_ENTRIES: u64 = 65_536
+
+/// ISO A4 page width in PDF points (210 mm).
+pub const A4_WIDTH: f64 = 595.28
+/// ISO A4 page height in PDF points (297 mm).
+pub const A4_HEIGHT: f64 = 841.89
+/// ISO A6 / 100x150 mm thermal shipping label width in PDF points.
+pub const A6_WIDTH: f64 = 283.46
+/// ISO A6 / 100x150 mm thermal shipping label height in PDF points.
+pub const A6_HEIGHT: f64 = 425.20
+
+/// Typed error returned by `pdf_write` operations.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidInput { msg: str },
+    InvalidPdf { msg: str },
+    LimitExceeded { what: str },
+    EmptyDocument,
+    NoActivePage,
+}
+
+/// Built-in PDF Standard 14 Type1 fonts configured with `/WinAnsiEncoding`.
+@derive(Copy, Eq, Show)
+pub enum Font {
+    Helvetica,
+    HelveticaBold,
+    Courier,
+}
+
+/// RGB color with components clamped to `[0.0, 1.0]` when serialized.
+@derive(Copy, Show)
+pub struct Color {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+/// Axis-aligned rectangle in PDF user-space points `(x0, y0)` to `(x1, y1)`.
+@derive(Copy, Show)
+pub struct Rect {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+/// Returns the standard A4 page dimensions `(width, height)` in PDF points.
+pub fn page_size_a4() -> (f64, f64) {
+    (A4_WIDTH, A4_HEIGHT)
+}
+
+/// Returns the 100x150 mm (A6 thermal label) page dimensions `(width, height)` in PDF points.
+pub fn page_size_a6() -> (f64, f64) {
+    (A6_WIDTH, A6_HEIGHT)
+}
+
+/// Clamps a color channel to `[0.0, 1.0]`, mapping NaN/negative to `0.0`.
+pub fn clamp01(v: f64) -> f64 {
+    if !(v == v) || v <= 0.0 {
+        0.0
+    } else if v >= 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Returns true if `v` is a finite IEEE-754 floating-point number.
+pub fn is_finite(v: f64) -> bool {
+    std.f64.is_finite(v)
+}
+
+/// Returns the PDF resource name (`/F1`, `/F2`, `/F3`) for a built-in font.
+pub fn font_resource_name(font: Font) -> str {
+    match font {
+        .Helvetica => "/F1",
+        .HelveticaBold => "/F2",
+        .Courier => "/F3",
+    }
+}

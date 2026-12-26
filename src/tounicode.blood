@@ -1,0 +1,396 @@
+/// Parser and decoder for PDF `/ToUnicode` CMap streams (`beginbfchar`/`beginbfrange`).
+namespace pdf_write
+
+/// Lookup table built from a PDF `/ToUnicode` CMap stream.
+pub struct ToUnicodeCMap {
+    priv entries: Map<u64, str>,
+    priv code_lengths: Vec<u64>,
+}
+
+/// Returns the number of character mappings stored in `cmap`.
+pub fn cmap_entry_count(cmap: ToUnicodeCMap) -> u64 {
+    cmap.entries.len()
+}
+
+priv fn cmap_key(byte_len: u64, code: u32) -> u64 {
+    (byte_len << 32) | code.to_u64()
+}
+
+/// Looks up a decoded UTF-8 string for a character code of exact `byte_len` (1..=4).
+pub fn cmap_lookup_len(cmap: ToUnicodeCMap, code: u32, byte_len: u64) -> Option<str> {
+    cmap.entries.lookup(cmap_key(byte_len, code))
+}
+
+/// Looks up a decoded UTF-8 string for `code`, trying known codespace byte lengths
+/// from longest to shortest (falling back to 2-byte then 1-byte).
+pub fn cmap_lookup(cmap: ToUnicodeCMap, code: u32) -> Option<str> {
+    for bl in cmap.code_lengths.view_of() {
+        if cmap.entries.lookup(cmap_key(bl, code)) is .Some(s) {
+            return .Some(s)
+        }
+    }
+    if cmap.entries.lookup(cmap_key(2, code)) is .Some(s) {
+        return .Some(s)
+    }
+    cmap.entries.lookup(cmap_key(1, code))
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn is_cmap_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0C || b == 0
+}
+
+priv fn is_cmap_delim(b: u8) -> bool {
+    b == '<' || b == '>' || b == '[' || b == ']' || b == '(' || b == ')' || b == '/' || b == '%'
+}
+
+priv fn skip_ws_and_comments(src: [u8], pos: u64) -> u64 {
+    let i = pos
+    let n = src.len()
+    while i < n {
+        let b = src[i]
+        if is_cmap_ws(b) {
+            i += 1
+        } else if b == '%' {
+            i += 1
+            while i < n && src[i] != '\n' && src[i] != '\r' {
+                i += 1
+            }
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+/// Decodes a hex token `<...>` into raw bytes, advancing `pos` past `>`.
+priv fn read_hex_bytes(src: [u8], pos: u64) -> (Vec<u8>, u64) fails { Error } {
+    let i = skip_ws_and_comments(src, pos)
+    if i >= src.len() || src[i] != '<' {
+        fail .InvalidInput { msg: "expected '<' in ToUnicode CMap" }
+    }
+    i += 1
+    let raw_nibbles: Vec<u8> = Vec.new()
+    let n = src.len()
+    while i < n {
+        let b = src[i]
+        if b == '>' {
+            i += 1
+            let bytes: Vec<u8> = Vec.with_capacity((raw_nibbles.len() + 1) / 2)
+            let k: u64 = 0
+            while k < raw_nibbles.len() {
+                let hi = raw_nibbles[k]
+                let lo = if k + 1 < raw_nibbles.len() { raw_nibbles[k + 1] } else { 0 }
+                bytes.push((hi << 4) | lo)
+                k += 2
+            }
+            return (bytes, i)
+        } else if is_cmap_ws(b) {
+            i += 1
+        } else {
+            match hex_nibble(b) {
+                .Some(nv) => {
+                    raw_nibbles.push(nv)
+                    i += 1
+                },
+                .None => fail .InvalidInput { msg: "invalid hex digit in ToUnicode CMap" },
+            }
+        }
+    }
+    fail .InvalidInput { msg: "unterminated hex string in ToUnicode CMap" }
+}
+
+priv fn read_word(src: [u8], pos: u64) -> (str, u64) {
+    let i = skip_ws_and_comments(src, pos)
+    let start = i
+    let n = src.len()
+    while i < n && !is_cmap_ws(src[i]) && !is_cmap_delim(src[i]) {
+        i += 1
+    }
+    let slice = src[start..i]
+    let s = std.text.from_utf8_slice(slice) ?? ""
+    (s, i)
+}
+
+priv fn bytes_to_u32_be(bytes: [u8]) -> u32 fails { Error } {
+    if bytes.len() == 0 || bytes.len() > 4 {
+        fail .InvalidInput { msg: "CMap character code must be 1 to 4 bytes" }
+    }
+    let v: u32 = 0
+    for b in bytes {
+        v = (v << 8) | b.to_u32()
+    }
+    v
+}
+
+/// Decodes UTF-16BE bytes (handling surrogate pairs and multi-codepoint ligatures) into UTF-8.
+priv fn decode_utf16be_to_str(bytes: [u8]) -> str fails { Error } {
+    if bytes.len() == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    if bytes.len() == 1 {
+        push_utf8_codepoint(mut out, bytes[0].to_u32())
+        return out.to_str() catch { std.Malformed { .. } => fail .InvalidInput { msg: "UTF-8 encode failed" } }
+    }
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        let u = (bytes[i].to_u32() << 8) | bytes[i + 1].to_u32()
+        i += 2
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < bytes.len() {
+            let lo = (bytes[i].to_u32() << 8) | bytes[i + 1].to_u32()
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                i += 2
+                let cp = 0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00))
+                push_utf8_codepoint(mut out, cp)
+            } else {
+                push_utf8_codepoint(mut out, 0xFFFD)
+            }
+        } else {
+            push_utf8_codepoint(mut out, u)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail .InvalidInput { msg: "UTF-8 encode failed" } }
+}
+
+priv fn insert_code_len(mut lens: Vec<u64>, bl: u64) {
+    if bl == 0 || bl > 4 { return }
+    for existing in lens.view_of() {
+        if existing == bl { return }
+    }
+    lens.push(bl)
+}
+
+priv fn sort_desc(mut lens: Vec<u64>) {
+    let n = lens.len()
+    for i in 0..n {
+        let max_idx = i
+        for j in (i + 1)..n {
+            if lens[j] > lens[max_idx] {
+                max_idx = j
+            }
+        }
+        if max_idx != i {
+            let tmp = lens[i]
+            lens[i] = lens[max_idx]
+            lens[max_idx] = tmp
+        }
+    }
+}
+
+priv fn increment_utf16be(mut dst: Vec<u8>) {
+    if dst.len() == 0 { return }
+    let idx = dst.len()
+    while idx > 0 {
+        idx -= 1
+        let next = dst[idx].to_u16() + 1
+        if next <= 0xFF {
+            dst[idx] = next.to_u8()
+            return
+        }
+        dst[idx] = 0
+    }
+}
+
+/// Parses a PDF `/ToUnicode` CMap stream into a `ToUnicodeCMap` lookup table.
+/// Supports `begincodespacerange`, `beginbfchar`, and both scalar and array forms of
+/// `beginbfrange`.
+pub fn parse_tounicode_cmap(cmap_bytes: [u8]) -> ToUnicodeCMap fails { Error } {
+    if cmap_bytes.len() > MAX_CMAP_BYTES {
+        fail .LimitExceeded { what: "ToUnicode CMap size" }
+    }
+    let entries: Map<u64, str> = Map.new()
+    let code_lengths: Vec<u64> = Vec.new()
+    let pos: u64 = 0
+    let n = cmap_bytes.len()
+
+    while pos < n {
+        let cur = skip_ws_and_comments(cmap_bytes, pos)
+        if cur >= n { break }
+        let b = cmap_bytes[cur]
+        if is_cmap_delim(b) {
+            pos = cur + 1
+            continue
+        }
+        let (word, next_pos) = read_word(cmap_bytes, cur)
+        pos = next_pos
+
+        if word == "begincodespacerange" {
+            while pos < n {
+                let p = skip_ws_and_comments(cmap_bytes, pos)
+                if p >= n { break }
+                if cmap_bytes[p] == '<' {
+                    let (lo, p1) = read_hex_bytes(cmap_bytes, p)?
+                    let (hi, p2) = read_hex_bytes(cmap_bytes, p1)?
+                    insert_code_len(mut code_lengths, lo.len())
+                    insert_code_len(mut code_lengths, hi.len())
+                    pos = p2
+                } else {
+                    let (ew, p1) = read_word(cmap_bytes, p)
+                    pos = p1
+                    if ew == "endcodespacerange" { break }
+                }
+            }
+        } else if word == "beginbfchar" {
+            while pos < n {
+                let p = skip_ws_and_comments(cmap_bytes, pos)
+                if p >= n { break }
+                if cmap_bytes[p] == '<' {
+                    let (src_b, p1) = read_hex_bytes(cmap_bytes, p)?
+                    let (dst_b, p2) = read_hex_bytes(cmap_bytes, p1)?
+                    let code = bytes_to_u32_be(src_b.view_of())?
+                    let bl = src_b.len()
+                    insert_code_len(mut code_lengths, bl)
+                    let text = decode_utf16be_to_str(dst_b.view_of())?
+                    if entries.len() >= MAX_CMAP_ENTRIES && !entries.contains(cmap_key(bl, code)) {
+                        fail .LimitExceeded { what: "ToUnicode CMap entries" }
+                    }
+                    entries.insert(cmap_key(bl, code), text)
+                    pos = p2
+                } else {
+                    let (ew, p1) = read_word(cmap_bytes, p)
+                    pos = p1
+                    if ew == "endbfchar" { break }
+                }
+            }
+        } else if word == "beginbfrange" {
+            while pos < n {
+                let p = skip_ws_and_comments(cmap_bytes, pos)
+                if p >= n { break }
+                if cmap_bytes[p] == '<' {
+                    let (lo_b, p1) = read_hex_bytes(cmap_bytes, p)?
+                    let (hi_b, p2) = read_hex_bytes(cmap_bytes, p1)?
+                    let lo_code = bytes_to_u32_be(lo_b.view_of())?
+                    let hi_code = bytes_to_u32_be(hi_b.view_of())?
+                    if hi_code < lo_code {
+                        fail .InvalidInput { msg: "bfrange end code is less than start code" }
+                    }
+                    let bl = lo_b.len()
+                    insert_code_len(mut code_lengths, bl)
+                    let p3 = skip_ws_and_comments(cmap_bytes, p2)
+                    if p3 >= n {
+                        fail .InvalidInput { msg: "truncated bfrange entry" }
+                    }
+                    if cmap_bytes[p3] == '[' {
+                        // Array form: <lo> <hi> [ <d1> <d2> ... ]
+                        let arr_pos = p3 + 1
+                        let cur_code = lo_code
+                        while arr_pos < n {
+                            let ap = skip_ws_and_comments(cmap_bytes, arr_pos)
+                            if ap >= n {
+                                fail .InvalidInput { msg: "unterminated bfrange array" }
+                            }
+                            if cmap_bytes[ap] == ']' {
+                                pos = ap + 1
+                                break
+                            }
+                            let (dst_b, ap_next) = read_hex_bytes(cmap_bytes, ap)?
+                            arr_pos = ap_next
+                            if cur_code <= hi_code {
+                                let text = decode_utf16be_to_str(dst_b.view_of())?
+                                if entries.len() >= MAX_CMAP_ENTRIES && !entries.contains(cmap_key(bl, cur_code)) {
+                                    fail .LimitExceeded { what: "ToUnicode CMap entries" }
+                                }
+                                entries.insert(cmap_key(bl, cur_code), text)
+                                if cur_code < std.u32.MAX {
+                                    cur_code += 1
+                                }
+                            }
+                        }
+                    } else {
+                        // Scalar form: <lo> <hi> <dstStart>
+                        let (dst_start, p4) = read_hex_bytes(cmap_bytes, p3)?
+                        let span = (hi_code - lo_code).to_u64() + 1
+                        if span > MAX_CMAP_ENTRIES {
+                            fail .LimitExceeded { what: "ToUnicode bfrange span" }
+                        }
+                        let cur_dst = dst_start
+                        for offset in 0..span {
+                            let code = lo_code + offset.to_u32()
+                            let text = decode_utf16be_to_str(cur_dst.view_of())?
+                            if entries.len() >= MAX_CMAP_ENTRIES && !entries.contains(cmap_key(bl, code)) {
+                                fail .LimitExceeded { what: "ToUnicode CMap entries" }
+                            }
+                            entries.insert(cmap_key(bl, code), text)
+                            increment_utf16be(mut cur_dst)
+                        }
+                        pos = p4
+                    }
+                } else {
+                    let (ew, p1) = read_word(cmap_bytes, p)
+                    pos = p1
+                    if ew == "endbfrange" { break }
+                }
+            }
+        }
+    }
+
+    sort_desc(mut code_lengths)
+    ToUnicodeCMap { entries, code_lengths }
+}
+
+/// Decodes raw PDF character-code bytes using `cmap`, matching codespace lengths longest-first.
+/// Unmapped single bytes are passed through via WinAnsi fallback (`winansi_to_unicode`).
+pub fn decode_bytes(cmap: ToUnicodeCMap, raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2)
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let matched = false
+        for bl in cmap.code_lengths.view_of() {
+            if !matched && bl > 0 && bl <= 4 && i + bl <= n {
+                let code: u32 = 0
+                for k in 0..bl {
+                    code = (code << 8) | raw[i + k].to_u32()
+                }
+                if cmap.entries.lookup(cmap_key(bl, code)) is .Some(s) {
+                    out.push_str(s)
+                    i += bl
+                    matched = true
+                }
+            }
+        }
+        if !matched {
+            push_utf8_codepoint(mut out, winansi_to_unicode(raw[i]))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Decodes a PDF hex text string (with or without surrounding `<` `>` and whitespace)
+/// using `cmap`.
+pub fn decode_hex_string(cmap: ToUnicodeCMap, hex: str) -> str fails { Error } {
+    let nibbles: Vec<u8> = Vec.with_capacity(hex.len())
+    let n = hex.len()
+    for i in 0..n {
+        let b = hex.byte(i)
+        if b == '<' || b == '>' || is_cmap_ws(b) {
+            continue
+        }
+        match hex_nibble(b) {
+            .Some(nv) => nibbles.push(nv),
+            .None => fail .InvalidInput { msg: "invalid hex digit in PDF text string" },
+        }
+    }
+    let raw: Vec<u8> = Vec.with_capacity((nibbles.len() + 1) / 2)
+    let k: u64 = 0
+    while k < nibbles.len() {
+        let hi = nibbles[k]
+        let lo = if k + 1 < nibbles.len() { nibbles[k + 1] } else { 0 }
+        raw.push((hi << 4) | lo)
+        k += 2
+    }
+    decode_bytes(cmap, raw.view_of())
+}

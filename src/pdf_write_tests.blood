@@ -1,0 +1,434 @@
+/// Comprehensive tests for `pdf_write`: vector generation, WinAnsi Italian accents,
+/// images, tables, lossless MediaBox/CropBox cropping, metadata/XMP stripping,
+/// ToUnicode CMap decoding, and malformed-input error handling.
+namespace pdf_write.tests
+
+fn bytes_contain(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1
+    for i in 0..limit {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn minimal_jpeg() -> Vec<u8> {
+    // Valid minimal 1x1 baseline RGB JPEG (JFIF) — SOI..EOI.
+    let v: Vec<u8> = Vec.new()
+    let data: [u8; 20] = [
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+        0x00, 0x01, 0xFF, 0xD9,
+    ]
+    for b in data { v.push(b) }
+    v
+}
+
+test "winansi maps all Italian accents and currency/punctuation symbols" {
+    let encoded = pdf_write.utf8_to_winansi("àèéìòùÀÈÉÌÒÙ°€«»—–")
+    let expected: [u8; 18] = [
+        0xE0, 0xE8, 0xE9, 0xEC, 0xF2, 0xF9,
+        0xC0, 0xC8, 0xC9, 0xCC, 0xD2, 0xD9,
+        0xB0, 0x80, 0xAB, 0xBB, 0x97, 0x96,
+    ]
+    assert encoded.len() == expected.len()
+    for i in 0..expected.len() {
+        assert encoded[i] == expected[i]
+    }
+    // Roundtrip back to Unicode scalars.
+    assert pdf_write.winansi_to_unicode(0x80) == 0x20AC
+    assert pdf_write.winansi_to_unicode(0xE0) == 0x00E0
+    assert pdf_write.winansi_to_unicode(0x97) == 0x2014
+    assert pdf_write.winansi_to_unicode(0x96) == 0x2013
+    // Unmapped emoji falls back to '?'.
+    let fallback = pdf_write.utf8_to_winansi("A🚀B")
+    assert fallback.len() == 3
+    assert fallback[0] == 'A'
+    assert fallback[1] == '?'
+    assert fallback[2] == 'B'
+}
+
+test "pdf literal escaping handles parens, backslash, and newlines" {
+    let out = std.bytes.Bytes.new()
+    pdf_write.push_pdf_literal_winansi(mut out, "a(b)\\c\nd\re")
+    let s = out.to_str()?
+    assert s == "(a\\(b\\)\\\\c\\nd\\re)"
+}
+
+test "push_f64 formats deterministically without scientific notation or -0" {
+    let out = std.bytes.Bytes.new()
+    pdf_write.push_f64(mut out, 0.0)
+    out.push_byte('|')
+    pdf_write.push_f64(mut out, -0.0)
+    out.push_byte('|')
+    pdf_write.push_f64(mut out, 595.28)
+    out.push_byte('|')
+    pdf_write.push_f64(mut out, 12.5)
+    out.push_byte('|')
+    pdf_write.push_f64(mut out, -3.25)
+    out.push_byte('|')
+    pdf_write.push_f64(mut out, std.f64.NAN)
+    let s = out.to_str()?
+    assert s == "0|0|595.28|12.5|-3.25|0"
+}
+
+test "generates deterministic multi-page PDF 1.7 with fonts, shapes, table, and images" {
+    let doc = pdf_write.PdfDoc.new()
+    pdf_write.add_a4_page(mut doc)?
+    pdf_write.fill_rect(mut doc, 30.0, 770.0, 535.28, 40.0, 0.12, 0.25, 0.45)?
+    pdf_write.draw_text_color(mut doc, 40.0, 785.0, 14.0, .HelveticaBold, "Fattura N° 42 — € 1.234,50", 1.0, 1.0, 1.0)?
+    pdf_write.draw_text(mut doc, 40.0, 740.0, 11.0, .Helvetica, "Città: Roma (è così, più o meno «ok»)")?
+    pdf_write.draw_text(mut doc, 40.0, 720.0, 10.0, .Courier, "CODICE: IT-2026-0001")?
+    pdf_write.draw_rect(mut doc, 35.0, 700.0, 220.0, 35.0, 1.0)?
+    pdf_write.draw_line(mut doc, 35.0, 690.0, 565.0, 690.0, 0.75)?
+
+    let col_w: [f64; 3] = [200.0, 100.0, 120.0]
+    let headers: [str; 3] = ["Descrizione", "Qta", "Prezzo"]
+    let cells: [str; 6] = ["Caffè espresso", "2", "€ 3,00", "Brioche alla crema", "1", "€ 1,50"]
+    pdf_write.draw_table(mut doc, 40.0, 660.0, col_w, headers, cells, 20.0, 10.0)?
+
+    let jpg = minimal_jpeg()
+    pdf_write.embed_jpeg(mut doc, 40.0, 500.0, 60.0, 40.0, jpg.view_of(), 1, 1)?
+    let rgb: [u8; 12] = [
+        255, 0, 0,  0, 255, 0,
+        0, 0, 255,  255, 255, 0,
+    ]
+    pdf_write.embed_rgb_image(mut doc, 120.0, 500.0, 40.0, 40.0, rgb, 2, 2)?
+
+    pdf_write.add_a6_page(mut doc)?
+    assert pdf_write.page_count(doc) == 2
+    pdf_write.draw_text(mut doc, 20.0, 390.0, 12.0, .HelveticaBold, "Etichetta 10x15")?
+
+    let pdf1 = pdf_write.to_bytes(doc)?
+    let pdf2 = pdf_write.to_bytes(doc)?
+    // 100% deterministic output.
+    assert pdf1.len() == pdf2.len()
+    for i in 0..pdf1.len() {
+        assert pdf1[i] == pdf2[i]
+    }
+    let bs = pdf1.view_of()
+    assert bytes_contain(bs, b"%PDF-1.7\n")
+    assert bytes_contain(bs, b"/Type /Catalog")
+    assert bytes_contain(bs, b"/Count 2")
+    assert bytes_contain(bs, b"/BaseFont /Helvetica")
+    assert bytes_contain(bs, b"/BaseFont /Helvetica-Bold")
+    assert bytes_contain(bs, b"/BaseFont /Courier")
+    assert bytes_contain(bs, b"/Encoding /WinAnsiEncoding")
+    assert bytes_contain(bs, b"/Filter /DCTDecode")
+    assert bytes_contain(bs, b"/ColorSpace /DeviceRGB")
+    assert bytes_contain(bs, b"/MediaBox [0 0 595.28 841.89]")
+    assert bytes_contain(bs, b"/MediaBox [0 0 283.46 425.2]")
+    assert bytes_contain(bs, b"xref\n0 ")
+    assert bytes_contain(bs, b"%%EOF\n")
+}
+
+test "crop_pdf_mediabox_lossless updates MediaBox and CropBox preserving vector stream" {
+    let doc = pdf_write.PdfDoc.new()
+    pdf_write.add_a4_page(mut doc)?
+    pdf_write.draw_rect(mut doc, 10.0, 500.0, 200.0, 100.0, 2.0)?
+    pdf_write.draw_text(mut doc, 20.0, 550.0, 10.0, .Courier, "TRACKING-998877")?
+    let orig = pdf_write.to_bytes(doc)?
+
+    let cropped = pdf_write.crop_pdf_mediabox_lossless(orig.view_of(), 0.0, 416.69, 283.46, 841.89)?
+    let cb = cropped.view_of()
+    assert bytes_contain(cb, b"/MediaBox [0 416.69 283.46 841.89]")
+    assert bytes_contain(cb, b"/CropBox [0 416.69 283.46 841.89]")
+    assert !bytes_contain(cb, b"/MediaBox [0 0 595.28 841.89]")
+    // Vector content preserved verbatim (no rasterization).
+    assert bytes_contain(cb, b"TRACKING-998877")
+    assert bytes_contain(cb, b"10 500 200 100 re S")
+    assert bytes_contain(cb, b"xref\n")
+    assert bytes_contain(cb, b"%%EOF\n")
+}
+
+test "strip_pdf_metadata removes Info fields and XMP Metadata block" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("%PDF-1.7\n")
+    let o1 = raw.len()
+    raw.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Metadata 5 0 R >>\nendobj\n")
+    let o2 = raw.len()
+    raw.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    let o3 = raw.len()
+    raw.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n")
+    let o4 = raw.len()
+    raw.push_str("4 0 obj\n<< /Length 2 >>\nstream\nq\nendstream\nendobj\n")
+    let xmp = "<?xpacket begin=\"\"?><x:xmpmeta><dc:creator>SecretUser</dc:creator></x:xmpmeta><?xpacket end=\"w\"?>"
+    let o5 = raw.len()
+    raw.push_str("5 0 obj\n<< /Type /Metadata /Subtype /XML /Length ")
+    raw.push_u64(xmp.len())
+    raw.push_str(" >>\nstream\n")
+    raw.push_str(xmp)
+    raw.push_str("\nendstream\nendobj\n")
+    let o6 = raw.len()
+    raw.push_str("6 0 obj\n<< /Author (Mario Rossi) /Creator (MyTool) /Producer (SecretPDF) /Title (Top Secret) /Subject (Private) /Keywords (tax, id) >>\nendobj\n")
+    let xref_off = raw.len()
+    raw.push_str("xref\n0 7\n0000000000 65535 f \n")
+    pdf_write.push_u64_padded10(mut raw, o1); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o2); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o3); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o4); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o5); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o6); raw.push_str(" 00000 n \n")
+    raw.push_str("trailer\n<< /Size 7 /Root 1 0 R /Info 6 0 R >>\nstartxref\n")
+    raw.push_u64(xref_off)
+    raw.push_str("\n%%EOF\n")
+
+    let stripped = pdf_write.strip_pdf_metadata(raw.view_of())?
+    let sb = stripped.view_of()
+    assert !bytes_contain(sb, b"Mario Rossi")
+    assert !bytes_contain(sb, b"MyTool")
+    assert !bytes_contain(sb, b"SecretPDF")
+    assert !bytes_contain(sb, b"Top Secret")
+    assert !bytes_contain(sb, b"Private")
+    assert !bytes_contain(sb, b"tax, id")
+    assert !bytes_contain(sb, b"/Author")
+    assert !bytes_contain(sb, b"/Creator")
+    assert !bytes_contain(sb, b"/Producer")
+    assert !bytes_contain(sb, b"/Title")
+    assert !bytes_contain(sb, b"/Subject")
+    assert !bytes_contain(sb, b"/Keywords")
+    assert !bytes_contain(sb, b"/Metadata")
+    assert !bytes_contain(sb, b"xmpmeta")
+    assert !bytes_contain(sb, b"SecretUser")
+    assert !bytes_contain(sb, b"/Info")
+    assert bytes_contain(sb, b"/Type /Page")
+    assert bytes_contain(sb, b"%%EOF\n")
+}
+
+test "strip_pdf_metadata also strips metadata created by PdfDoc" {
+    let doc = pdf_write.PdfDoc.new()
+    pdf_write.set_author(mut doc, "Giulia Bianchi")
+    pdf_write.set_title(mut doc, "Ricevuta")
+    pdf_write.set_subject(mut doc, "Ordine")
+    pdf_write.set_creator(mut doc, "TestGen")
+    pdf_write.add_a4_page(mut doc)?
+    pdf_write.draw_text(mut doc, 50.0, 700.0, 12.0, .Helvetica, "Ciao")?
+    let orig = pdf_write.to_bytes(doc)?
+    assert bytes_contain(orig.view_of(), b"Giulia Bianchi")
+
+    let stripped = pdf_write.strip_pdf_metadata(orig.view_of())?
+    assert !bytes_contain(stripped.view_of(), b"Giulia Bianchi")
+    assert !bytes_contain(stripped.view_of(), b"Ricevuta")
+    assert !bytes_contain(stripped.view_of(), b"TestGen")
+    assert bytes_contain(stripped.view_of(), b"Ciao")
+}
+
+test "parse_tounicode_cmap decodes bfchar, scalar bfrange, array bfrange, ligatures, and surrogates" {
+    let cmap_txt = """
+    % Italian ToUnicode CMap sample
+    1 begincodespacerange
+    <0000> <FFFF>
+    endcodespacerange
+    4 beginbfchar
+    <0001> <00E0>
+    <0002> <20AC>
+    <0003> <00660069>
+    <0004> <D83DDE00>
+    endbfchar
+    2 beginbfrange
+    <0010> <0013> <0041>
+    <0020> <0022> [<00E8> <00E9> <00F2>]
+    endbfrange
+    """
+    let cmap_bytes = std.bytes.of_str(cmap_txt)
+    let cmap = pdf_write.parse_tounicode_cmap(cmap_bytes.view_of())?
+    assert pdf_write.cmap_entry_count(cmap) == 11
+    assert pdf_write.cmap_lookup(cmap, 0x0001) == .Some("à")
+    assert pdf_write.cmap_lookup(cmap, 0x0002) == .Some("€")
+    assert pdf_write.cmap_lookup(cmap, 0x0003) == .Some("fi")
+    assert pdf_write.cmap_lookup(cmap, 0x0004) == .Some("😀")
+    assert pdf_write.cmap_lookup(cmap, 0x0010) == .Some("A")
+    assert pdf_write.cmap_lookup(cmap, 0x0013) == .Some("D")
+    assert pdf_write.cmap_lookup(cmap, 0x0020) == .Some("è")
+    assert pdf_write.cmap_lookup(cmap, 0x0022) == .Some("ò")
+
+    let decoded = pdf_write.decode_hex_string(cmap, "<0010 0001 0020 0021 0022 0002 0003>")?
+    assert decoded == "Aàèéò€fi"
+}
+
+test "error handling on empty docs, missing pages, bad images, and malformed PDFs/CMaps" {
+    // Empty document serialization fails.
+    let empty = pdf_write.PdfDoc.new()
+    let empty_err = try {
+        let _ = pdf_write.to_bytes(empty)?
+        false
+    } catch {
+        pdf_write.Error.EmptyDocument => true,
+        e => fail e,
+    }
+    assert empty_err
+
+    // Drawing without an active page fails.
+    let no_page_err = false
+    pdf_write.draw_text(mut empty, 10.0, 10.0, 12.0, .Helvetica, "x") catch {
+        pdf_write.Error.NoActivePage => { no_page_err = true },
+        e => fail e,
+    }
+    assert no_page_err
+
+    // Invalid JPEG header and mismatched RGB size fail.
+    pdf_write.add_a4_page(mut empty)?
+    let bad_jpg = false
+    pdf_write.embed_jpeg(mut empty, 0.0, 0.0, 10.0, 10.0, b"NOTJPG", 1, 1) catch {
+        pdf_write.Error.InvalidInput { .. } => { bad_jpg = true },
+        e => fail e,
+    }
+    assert bad_jpg
+
+    let bad_rgb = false
+    pdf_write.embed_rgb_image(mut empty, 0.0, 0.0, 10.0, 10.0, [1, 2, 3], 2, 2) catch {
+        pdf_write.Error.InvalidInput { .. } => { bad_rgb = true },
+        e => fail e,
+    }
+    assert bad_rgb
+
+    // Invalid PDF header fails in crop and strip.
+    let bad_crop = try {
+        let _ = pdf_write.crop_pdf_mediabox_lossless(b"garbage", 0.0, 0.0, 100.0, 100.0)?
+        false
+    } catch {
+        pdf_write.Error.InvalidPdf { .. } => true,
+        e => fail e,
+    }
+    assert bad_crop
+
+    let bad_strip = try {
+        let _ = pdf_write.strip_pdf_metadata(b"not a pdf")?
+        false
+    } catch {
+        pdf_write.Error.InvalidPdf { .. } => true,
+        e => fail e,
+    }
+    assert bad_strip
+
+    // Reversed crop box fails.
+    let rev_crop = try {
+        let _ = pdf_write.crop_pdf_mediabox_lossless(b"%PDF-1.7\n", 100.0, 0.0, 50.0, 100.0)?
+        false
+    } catch {
+        pdf_write.Error.InvalidInput { .. } => true,
+        e => fail e,
+    }
+    assert rev_crop
+
+    // Encrypted PDF refused.
+    let enc_pdf = b"%PDF-1.7\n1 0 obj\n<< /Encrypt 2 0 R >>\nendobj\ntrailer\n<< /Root 1 0 R /Encrypt 2 0 R >>\n%%EOF\n"
+    let enc_err = try {
+        let _ = pdf_write.strip_pdf_metadata(enc_pdf)?
+        false
+    } catch {
+        pdf_write.Error.InvalidPdf { .. } => true,
+        e => fail e,
+    }
+    assert enc_err
+
+    // Malformed CMap hex digit fails.
+    let bad_cmap = try {
+        let _ = pdf_write.parse_tounicode_cmap(b"1 beginbfchar\n<00ZZ> <0041>\nendbfchar")?
+        false
+    } catch {
+        pdf_write.Error.InvalidInput { .. } => true,
+        e => fail e,
+    }
+    assert bad_cmap
+
+    // Reversed bfrange fails.
+    let bad_range = try {
+        let _ = pdf_write.parse_tounicode_cmap(b"1 beginbfrange\n<0020> <0010> <0041>\nendbfrange")?
+        false
+    } catch {
+        pdf_write.Error.InvalidInput { .. } => true,
+        e => fail e,
+    }
+    assert bad_range
+
+    // Unterminated bfrange array fails.
+    let unterm_arr = try {
+        let _ = pdf_write.parse_tounicode_cmap(b"1 beginbfrange\n<0001> <0002> [<0041> <0042>\nendbfrange")?
+        false
+    } catch {
+        pdf_write.Error.InvalidInput { .. } => true,
+        e => fail e,
+    }
+    assert unterm_arr
+
+    // Table column mismatch fails.
+    let bad_tbl = try {
+        let cw: [f64; 2] = [100.0, 100.0]
+        let hdr: [str; 1] = ["OnlyOne"]
+        let cells: [str; 2] = ["a", "b"]
+        pdf_write.draw_table(mut empty, 10.0, 700.0, cw, hdr, cells, 20.0, 10.0)?
+        false
+    } catch {
+        pdf_write.Error.InvalidInput { .. } => true,
+        e => fail e,
+    }
+    assert bad_tbl
+
+    // Mismatched cell count (not multiple of ncols) fails.
+    let bad_cells = try {
+        let cw: [f64; 2] = [100.0, 100.0]
+        let hdr: [str; 2] = ["A", "B"]
+        let cells: [str; 3] = ["1", "2", "3"]
+        pdf_write.draw_table(mut empty, 10.0, 700.0, cw, hdr, cells, 20.0, 10.0)?
+        false
+    } catch {
+        pdf_write.Error.InvalidInput { .. } => true,
+        e => fail e,
+    }
+    assert bad_cells
+
+    // 1-byte vs 2-byte CMap disambiguation and WinAnsi fallback in decode_bytes.
+    let cmap2 = pdf_write.parse_tounicode_cmap(b"1 begincodespacerange\n<00> <FF>\n<0000> <FFFF>\nendcodespacerange\n2 beginbfchar\n<01> <0041>\n<0001> <0042>\nendbfchar")?
+    assert pdf_write.cmap_lookup_len(cmap2, 1, 1) == .Some("A")
+    assert pdf_write.cmap_lookup_len(cmap2, 1, 2) == .Some("B")
+    let raw_seq: [u8; 4] = [0x00, 0x01, 0x01, 0xE0]
+    assert pdf_write.decode_bytes(cmap2, raw_seq) == "BAà"
+}
+
+test "crop_pdf_mediabox_lossless handles inherited MediaBox and incremental updates" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("%PDF-1.4\n")
+    let o1 = raw.len()
+    raw.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let o2 = raw.len()
+    raw.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 595 842] >>\nendobj\n")
+    let o3 = raw.len()
+    raw.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n")
+    let o4 = raw.len()
+    raw.push_str("4 0 obj\n<< /Length 2 >>\nstream\nq\nendstream\nendobj\n")
+    let xref1 = raw.len()
+    raw.push_str("xref\n0 5\n0000000000 65535 f \n")
+    pdf_write.push_u64_padded10(mut raw, o1); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o2); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o3); raw.push_str(" 00000 n \n")
+    pdf_write.push_u64_padded10(mut raw, o4); raw.push_str(" 00000 n \n")
+    raw.push_str("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n")
+    raw.push_u64(xref1)
+    raw.push_str("\n%%EOF\n")
+    // Incremental update redefining object 4.
+    let o4b = raw.len()
+    raw.push_str("4 0 obj\n<< /Length 6 >>\nstream\nq Q\n\n\nendstream\nendobj\n")
+    let xref2 = raw.len()
+    raw.push_str("xref\n4 1\n")
+    pdf_write.push_u64_padded10(mut raw, o4b); raw.push_str(" 00000 n \n")
+    raw.push_str("trailer\n<< /Size 5 /Root 1 0 R /Prev ")
+    raw.push_u64(xref1)
+    raw.push_str(" >>\nstartxref\n")
+    raw.push_u64(xref2)
+    raw.push_str("\n%%EOF\n")
+
+    let cropped = pdf_write.crop_pdf_mediabox_lossless(raw.view_of(), 10.0, 20.0, 293.46, 445.20)?
+    let cb = cropped.view_of()
+    assert bytes_contain(cb, b"/MediaBox [10 20 293.46 445.2]")
+    assert bytes_contain(cb, b"/CropBox [10 20 293.46 445.2]")
+    assert bytes_contain(cb, b"q Q")
+    assert !bytes_contain(cb, b"/Prev")
+}

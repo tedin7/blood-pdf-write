@@ -1,0 +1,11 @@
+/// Exported C and WebAssembly ABI entry points over pure `pdf_write`.
+Package {
+    name: "wasm_pdf_write"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "pdf_write" }
+    ]
+    ffi: Ffi { symbols: ["pdf_*"] }
+}

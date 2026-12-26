@@ -1,0 +1,8 @@
+.blood/
+dist/
+*.wasm
+*.so
+*.dylib
+*.a
+*.o
+/tmp/

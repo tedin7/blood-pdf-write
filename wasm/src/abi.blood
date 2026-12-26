@@ -1,0 +1,103 @@
+/// Pure WebAssembly / C-ABI exports wrapping `pdf_write` using caller-owned buffers.
+namespace wasm_pdf_write
+
+/// Status code: invalid input or malformed PDF/CMap.
+pub const ERR_INVALID: i64 = -1
+/// Status code: caller output buffer is too small for the result bytes.
+pub const ERR_OUTPUT_TOO_SMALL: i64 = -2
+/// Status code: input or output exceeded built-in safety limit.
+pub const ERR_LIMIT: i64 = -3
+
+priv fn error_code(err: pdf_write.Error) -> i64 {
+    match err {
+        .LimitExceeded { .. } => ERR_LIMIT,
+        _ => ERR_INVALID,
+    }
+}
+
+priv fn copy_into(src: [u8], mut out: [u8]) -> i64 {
+    if src.len() > out.len() {
+        return ERR_OUTPUT_TOO_SMALL
+    }
+    for i in 0..src.len() {
+        out[i] = src[i]
+    }
+    src.len().to_i64()
+}
+
+/// Returns the ABI version magic (`0x5044_4631`, "PDF1").
+@export("pdf_abi_version")
+pub fn pdf_abi_version() -> u32 {
+    0x5044_4631
+}
+
+/// Converts UTF-8 input bytes to WinAnsi (Windows-1252) bytes into `out`.
+/// Returns byte count written on success, or a negative `ERR_*` code.
+@export("pdf_utf8_to_winansi")
+pub fn pdf_utf8_to_winansi(utf8_bytes: [u8], mut out: [u8]) -> i64 {
+    let text = std.text.from_utf8_slice(utf8_bytes) catch { std.Malformed { .. } => return ERR_INVALID }
+    let encoded = pdf_write.utf8_to_winansi(text)
+    copy_into(encoded.view_of(), mut out)
+}
+
+/// Generates a 100x150 mm (A6 thermal label) PDF 1.7 with a title and body line into `out`.
+/// Returns byte count written on success, or a negative `ERR_*` code.
+@export("pdf_write_sample_label")
+pub fn pdf_write_sample_label(title_utf8: [u8], body_utf8: [u8], mut out: [u8]) -> i64 {
+    let title = std.text.from_utf8_slice(title_utf8) catch { std.Malformed { .. } => return ERR_INVALID }
+    let body = std.text.from_utf8_slice(body_utf8) catch { std.Malformed { .. } => return ERR_INVALID }
+    let bytes = try {
+        let doc = pdf_write.PdfDoc.new()
+        pdf_write.add_a6_page(mut doc)?
+        pdf_write.draw_rect(mut doc, 10.0, 10.0, 263.46, 405.20, 1.0)?
+        pdf_write.fill_rect(mut doc, 10.0, 375.20, 263.46, 40.0, 0.10, 0.10, 0.10)?
+        pdf_write.draw_text_color(mut doc, 18.0, 390.0, 14.0, .HelveticaBold, title, 1.0, 1.0, 1.0)?
+        pdf_write.draw_text(mut doc, 18.0, 345.0, 11.0, .Helvetica, body)?
+        pdf_write.to_bytes(doc)?
+    } catch {
+        e => return error_code(e),
+    }
+    copy_into(bytes.view_of(), mut out)
+}
+
+/// Losslessly crops `/MediaBox` and `/CropBox` on every page of `pdf_bytes` into `out`.
+/// Returns byte count written on success, or a negative `ERR_*` code.
+@export("pdf_crop_mediabox")
+pub fn pdf_crop_mediabox(
+    pdf_bytes: [u8],
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    mut out: [u8],
+) -> i64 {
+    let cropped = pdf_write.crop_pdf_mediabox_lossless(pdf_bytes, x0, y0, x1, y1) catch {
+        e => return error_code(e),
+    }
+    copy_into(cropped.view_of(), mut out)
+}
+
+/// Strips `/Info` metadata keys and XMP `/Metadata` XML blocks from `pdf_bytes` into `out`.
+/// Returns byte count written on success, or a negative `ERR_*` code.
+@export("pdf_strip_metadata")
+pub fn pdf_strip_metadata(pdf_bytes: [u8], mut out: [u8]) -> i64 {
+    let stripped = pdf_write.strip_pdf_metadata(pdf_bytes) catch {
+        e => return error_code(e),
+    }
+    copy_into(stripped.view_of(), mut out)
+}
+
+/// Parses `cmap_bytes` and decodes a PDF hex text string (`hex_bytes`) as UTF-8 into `out`.
+/// Returns byte count written on success, or a negative `ERR_*` code.
+@export("pdf_tounicode_decode_hex")
+pub fn pdf_tounicode_decode_hex(cmap_bytes: [u8], hex_bytes: [u8], mut out: [u8]) -> i64 {
+    let hex = std.text.from_utf8_slice(hex_bytes) catch { std.Malformed { .. } => return ERR_INVALID }
+    let decoded = try {
+        let cmap = pdf_write.parse_tounicode_cmap(cmap_bytes)?
+        pdf_write.decode_hex_string(cmap, hex)?
+    } catch {
+        e => return error_code(e),
+    }
+    let db = std.bytes.of_str(decoded)
+    copy_into(db.view_of(), mut out)
+}

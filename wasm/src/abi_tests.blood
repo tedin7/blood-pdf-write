@@ -1,0 +1,34 @@
+namespace wasm_pdf_write.tests
+
+test "wasm ABI exports work end-to-end" {
+    assert wasm_pdf_write.pdf_abi_version() == 0x5044_4631
+
+    let win_out: [u8; 8] = [0; 8]
+    let wn = wasm_pdf_write.pdf_utf8_to_winansi(b"\xE2\x82\xAC\xC3\xA0", mut win_out)
+    assert wn == 2
+    assert win_out[0] == 0x80
+    assert win_out[1] == 0xE0
+
+    let buf: [u8; 4096] = [0; 4096]
+    let n = wasm_pdf_write.pdf_write_sample_label(b"ORDINE 123", b"Via Roma 1", mut buf)
+    assert n > 100
+
+    let small: [u8; 8] = [0; 8]
+    assert wasm_pdf_write.pdf_write_sample_label(b"A", b"B", mut small) == wasm_pdf_write.ERR_OUTPUT_TOO_SMALL
+
+    let pdf_in = buf[0..n.to_u64()]
+    let crop_out: [u8; 4096] = [0; 4096]
+    let cn = wasm_pdf_write.pdf_crop_mediabox(pdf_in, 0.0, 0.0, 283.46, 425.20, mut crop_out)
+    assert cn > 100
+
+    let strip_out: [u8; 4096] = [0; 4096]
+    let sn = wasm_pdf_write.pdf_strip_metadata(crop_out[0..cn.to_u64()], mut strip_out)
+    assert sn > 100
+
+    let cmap = b"1 beginbfchar\n<0001> <00E0>\nendbfchar"
+    let dec_out: [u8; 16] = [0; 16]
+    let dn = wasm_pdf_write.pdf_tounicode_decode_hex(cmap, b"<0001>", mut dec_out)
+    assert dn == 2
+    assert dec_out[0] == 0xC3
+    assert dec_out[1] == 0xA0
+}

@@ -1,0 +1,213 @@
+/// WinAnsi (Windows-1252) encoding helpers and deterministic PDF scalar formatters.
+namespace pdf_write
+
+/// Maps a single Unicode scalar code point to a Windows-1252 byte.
+/// Unmapped code points return `None`.
+pub fn unicode_to_winansi(cp: u32) -> Option<u8> {
+    if cp <= 0x7F {
+        return .Some(cp.to_u8())
+    }
+    if cp >= 0xA0 && cp <= 0xFF {
+        return .Some(cp.to_u8())
+    }
+    match cp {
+        0x20AC => .Some(0x80), // €
+        0x201A => .Some(0x82), // ‚
+        0x0192 => .Some(0x83), // ƒ
+        0x201E => .Some(0x84), // „
+        0x2026 => .Some(0x85), // …
+        0x2020 => .Some(0x86), // †
+        0x2021 => .Some(0x87), // ‡
+        0x02C6 => .Some(0x88), // ˆ
+        0x2030 => .Some(0x89), // ‰
+        0x0160 => .Some(0x8A), // Š
+        0x2039 => .Some(0x8B), // ‹
+        0x0152 => .Some(0x8C), // Œ
+        0x017D => .Some(0x8E), // Ž
+        0x2018 => .Some(0x91), // ‘
+        0x2019 => .Some(0x92), // ’
+        0x201C => .Some(0x93), // “
+        0x201D => .Some(0x94), // ”
+        0x2022 => .Some(0x95), // •
+        0x2013 => .Some(0x96), // –
+        0x2014 => .Some(0x97), // —
+        0x02DC => .Some(0x98), // ˜
+        0x2122 => .Some(0x99), // ™
+        0x0161 => .Some(0x9A), // š
+        0x203A => .Some(0x9B), // ›
+        0x0153 => .Some(0x9C), // œ
+        0x017E => .Some(0x9E), // ž
+        0x0178 => .Some(0x9F), // Ÿ
+        _ => .None,
+    }
+}
+
+/// Maps a single Windows-1252 byte to its Unicode scalar code point.
+pub fn winansi_to_unicode(b: u8) -> u32 {
+    match b {
+        0x80 => 0x20AC,
+        0x82 => 0x201A,
+        0x83 => 0x0192,
+        0x84 => 0x201E,
+        0x85 => 0x2026,
+        0x86 => 0x2020,
+        0x87 => 0x2021,
+        0x88 => 0x02C6,
+        0x89 => 0x2030,
+        0x8A => 0x0160,
+        0x8B => 0x2039,
+        0x8C => 0x0152,
+        0x8E => 0x017D,
+        0x91 => 0x2018,
+        0x92 => 0x2019,
+        0x93 => 0x201C,
+        0x94 => 0x201D,
+        0x95 => 0x2022,
+        0x96 => 0x2013,
+        0x97 => 0x2014,
+        0x98 => 0x02DC,
+        0x99 => 0x2122,
+        0x9A => 0x0161,
+        0x9B => 0x203A,
+        0x9C => 0x0153,
+        0x9E => 0x017E,
+        0x9F => 0x0178,
+        _ => b.to_u32(),
+    }
+}
+
+/// Converts a UTF-8 string into Windows-1252 (`WinAnsiEncoding`) bytes.
+/// Unmapped Unicode characters are replaced with `?` (`0x3F`).
+pub fn utf8_to_winansi(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    for cp in text.chars() {
+        let mapped = unicode_to_winansi(cp) ?? 0x3F
+        out.push(mapped)
+    }
+    out
+}
+
+/// Appends a PDF literal string `(...)` encoded as WinAnsi, escaping `\`, `(`, `)`, `\r`, `\n`.
+pub fn push_pdf_literal_winansi(mut out: std.bytes.Bytes, text: str) {
+    let bytes = utf8_to_winansi(text)
+    out.push_byte('(')
+    for b in bytes.view_of() {
+        match b {
+            '\\' => {
+                out.push_byte('\\')
+                out.push_byte('\\')
+            },
+            '(' => {
+                out.push_byte('\\')
+                out.push_byte('(')
+            },
+            ')' => {
+                out.push_byte('\\')
+                out.push_byte(')')
+            },
+            '\r' => {
+                out.push_byte('\\')
+                out.push_byte('r')
+            },
+            '\n' => {
+                out.push_byte('\\')
+                out.push_byte('n')
+            },
+            _ => out.push_byte(b),
+        }
+    }
+    out.push_byte(')')
+}
+
+/// Appends a finite `f64` formatted deterministically in decimal PDF syntax (up to 4 decimal
+/// places, trailing zeros trimmed, `-0` normalized to `0`, non-finite formatted as `0`).
+pub fn push_f64(mut out: std.bytes.Bytes, value: f64) {
+    if !is_finite(value) {
+        out.push_byte('0')
+        return
+    }
+    // Scale by 10_000 and round half-away-from-zero for clean PDF coordinates.
+    let neg = value < 0.0
+    let abs_v = if neg { -value } else { value }
+    // Clamp absurdly large floats to stay inside u64 range safely.
+    let scaled_f = abs_v * 10000.0 + 0.5
+    if scaled_f >= 9.0e15 {
+        if neg { out.push_byte('-') }
+        let whole_f = abs_v
+        if whole_f >= 9.0e18 {
+            out.push_byte('0')
+        } else {
+            out.push_u64(whole_f.to_u64())
+        }
+        return
+    }
+    let scaled = scaled_f.to_u64()
+    if scaled == 0 {
+        out.push_byte('0')
+        return
+    }
+    if neg {
+        out.push_byte('-')
+    }
+    let whole = scaled / 10000
+    let frac = scaled % 10000
+    out.push_u64(whole)
+    if frac == 0 {
+        return
+    }
+    out.push_byte('.')
+    let d1 = (frac / 1000) % 10
+    let d2 = (frac / 100) % 10
+    let d3 = (frac / 10) % 10
+    let d4 = frac % 10
+    out.push_byte('0' + d1.to_u8())
+    if d2 == 0 && d3 == 0 && d4 == 0 { return }
+    out.push_byte('0' + d2.to_u8())
+    if d3 == 0 && d4 == 0 { return }
+    out.push_byte('0' + d3.to_u8())
+    if d4 == 0 { return }
+    out.push_byte('0' + d4.to_u8())
+}
+
+/// Appends a fixed 10-digit zero-padded decimal number (for classic PDF `xref` offsets).
+pub fn push_u64_padded10(mut out: std.bytes.Bytes, value: u64) {
+    let digits: [u8; 10] = ['0'; 10]
+    let v = value
+    let i: u64 = 10
+    while i > 0 {
+        i -= 1
+        digits[i] = '0' + (v % 10).to_u8()
+        v = v / 10
+    }
+    out.push_bytes(digits)
+}
+
+/// Appends a Unicode scalar code point encoded as UTF-8 bytes into `out`.
+pub fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        if cp >= 0xD800 && cp <= 0xDFFF {
+            // Replace lone surrogates with U+FFFD.
+            out.push_byte(0xEF)
+            out.push_byte(0xBF)
+            out.push_byte(0xBD)
+        } else {
+            out.push_byte((0xE0 | (cp >> 12)).to_u8())
+            out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        }
+    } else if cp <= 0x10FFFF {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte(0xEF)
+        out.push_byte(0xBF)
+        out.push_byte(0xBD)
+    }
+}

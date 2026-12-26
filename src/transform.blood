@@ -1,0 +1,788 @@
+/// Lossless PDF 1.7 structural transformers: MediaBox/CropBox cropping and metadata/XMP stripping.
+///
+/// Rewrites indirect objects verbatim (preserving vector content streams, fonts, barcodes,
+/// and embedded image XObjects without rasterizing) and regenerates an exact classic `xref`
+/// table, `trailer`, and `%%EOF`.
+namespace pdf_write
+
+struct RawObj {
+    priv num: u64,
+    priv gen: u64,
+    priv body: Vec<u8>,
+    priv is_stream: bool,
+    priv dict_start: u64,
+    priv dict_end: u64,
+    priv stream_start: u64,
+    priv stream_end: u64,
+}
+
+struct ParsedRawPdf {
+    priv header: Vec<u8>,
+    priv objs: Vec<RawObj>,
+    priv trailer_dict: Vec<u8>,
+}
+
+priv fn is_pdf_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0C || b == 0
+}
+
+priv fn is_pdf_delim(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn starts_at(src: [u8], pos: u64, lit: [u8]) -> bool {
+    if pos > src.len() || lit.len() > src.len() - pos { return false }
+    for i in 0..lit.len() {
+        if src[pos + i] != lit[i] { return false }
+    }
+    true
+}
+
+priv fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1
+    for i in 0..limit {
+        if starts_at(hay, i, needle) { return true }
+    }
+    false
+}
+
+priv fn skip_pdf_ws(src: [u8], pos: u64) -> u64 {
+    let i = pos
+    let n = src.len()
+    while i < n {
+        let b = src[i]
+        if is_pdf_ws(b) {
+            i += 1
+        } else if b == '%' {
+            i += 1
+            while i < n && src[i] != '\n' && src[i] != '\r' {
+                i += 1
+            }
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+priv fn parse_u64_at(src: [u8], pos: u64) -> Option<(u64, u64)> {
+    let i = pos
+    let n = src.len()
+    if i >= n || !is_digit(src[i]) { return .None }
+    let v: u64 = 0
+    while i < n && is_digit(src[i]) {
+        let d = (src[i] - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+        i += 1
+    }
+    .Some((v, i))
+}
+
+priv fn skip_literal_string(src: [u8], pos: u64) -> u64 fails { Error } {
+    // pos points at '('
+    let i = pos + 1
+    let depth: u64 = 1
+    let n = src.len()
+    while i < n && depth > 0 {
+        let b = src[i]
+        if b == '\\' {
+            i += 2
+        } else if b == '(' {
+            depth += 1
+            if depth > 512 { fail .LimitExceeded { what: "PDF literal string nesting" } }
+            i += 1
+        } else if b == ')' {
+            depth -= 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if depth != 0 { fail .InvalidPdf { msg: "unterminated literal string" } }
+    i
+}
+
+priv fn skip_hex_string(src: [u8], pos: u64) -> u64 fails { Error } {
+    // pos points at '<' (not '<<')
+    let i = pos + 1
+    let n = src.len()
+    while i < n {
+        if src[i] == '>' { return i + 1 }
+        i += 1
+    }
+    fail .InvalidPdf { msg: "unterminated hex string" }
+}
+
+priv fn skip_name(src: [u8], pos: u64) -> u64 {
+    let i = pos + 1
+    let n = src.len()
+    while i < n && !is_pdf_ws(src[i]) && !is_pdf_delim(src[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn skip_pdf_value(src: [u8], pos: u64, depth: u64) -> u64 fails { Error } {
+    if depth > MAX_DEPTH {
+        fail .LimitExceeded { what: "PDF nesting depth" }
+    }
+    let i = skip_pdf_ws(src, pos)
+    let n = src.len()
+    if i >= n { fail .InvalidPdf { msg: "unexpected EOF while scanning PDF value" } }
+    let b = src[i]
+    if b == '(' {
+        return skip_literal_string(src, i)?
+    }
+    if b == '<' {
+        if i + 1 < n && src[i + 1] == '<' {
+            let p = i + 2
+            while p < n {
+                p = skip_pdf_ws(src, p)
+                if p + 1 < n && src[p] == '>' && src[p + 1] == '>' {
+                    return p + 2
+                }
+                if p >= n || src[p] != '/' {
+                    fail .InvalidPdf { msg: "expected dictionary key name" }
+                }
+                let ke = skip_name(src, p)
+                p = skip_pdf_value(src, ke, depth + 1)?
+            }
+            fail .InvalidPdf { msg: "unterminated dictionary" }
+        }
+        return skip_hex_string(src, i)?
+    }
+    if b == '[' {
+        let p = i + 1
+        while p < n {
+            p = skip_pdf_ws(src, p)
+            if p < n && src[p] == ']' {
+                return p + 1
+            }
+            p = skip_pdf_value(src, p, depth + 1)?
+        }
+        fail .InvalidPdf { msg: "unterminated array" }
+    }
+    if b == '/' {
+        return skip_name(src, i)
+    }
+    // Could be an indirect reference `N G R` or a plain token.
+    if parse_u64_at(src, i) is .Some((_, end1)) {
+        let p2 = skip_pdf_ws(src, end1)
+        if parse_u64_at(src, p2) is .Some((_, end2)) {
+            let p3 = skip_pdf_ws(src, end2)
+            if p3 < n && src[p3] == 'R' && (p3 + 1 >= n || is_pdf_ws(src[p3 + 1]) || is_pdf_delim(src[p3 + 1])) {
+                return p3 + 1
+            }
+        }
+    }
+    while i < n && !is_pdf_ws(src[i]) && !is_pdf_delim(src[i]) {
+        i += 1
+    }
+    i
+}
+
+/// Looks up a direct integer `/Length` value inside a dictionary slice (ignores indirect refs).
+priv fn read_direct_length(dict: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    let n = dict.len()
+    while i < n {
+        let b = dict[i]
+        if b == '(' {
+            i = skip_literal_string(dict, i) catch { Error.InvalidPdf { .. } | Error.LimitExceeded { .. } | Error.InvalidInput { .. } | Error.EmptyDocument | Error.NoActivePage => return .None }
+        } else if b == '<' && (i + 1 >= n || dict[i + 1] != '<') {
+            i = skip_hex_string(dict, i) catch { Error.InvalidPdf { .. } | Error.LimitExceeded { .. } | Error.InvalidInput { .. } | Error.EmptyDocument | Error.NoActivePage => return .None }
+        } else if b == '/' && starts_at(dict, i, b"/Length") {
+            let after = i + 7
+            if after < n && (is_pdf_ws(dict[after]) || is_pdf_delim(dict[after])) {
+                let p = skip_pdf_ws(dict, after)
+                if parse_u64_at(dict, p) is .Some((v, end1)) {
+                    let p2 = skip_pdf_ws(dict, end1)
+                    if parse_u64_at(dict, p2) is .Some((_, end2)) {
+                        let p3 = skip_pdf_ws(dict, end2)
+                        if p3 < n && dict[p3] == 'R' {
+                            return .None
+                        }
+                    }
+                    return .Some(v)
+                }
+                return .None
+            }
+            i = after
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Reads the object number of an indirect reference for `key` (e.g. `b"/Info"`) in a dict.
+priv fn find_indirect_ref_in_dict(dict: [u8], key: [u8]) -> Option<u64> {
+    let p = skip_pdf_ws(dict, 0)
+    if p + 1 >= dict.len() || dict[p] != '<' || dict[p + 1] != '<' { return .None }
+    p += 2
+    let n = dict.len()
+    while p < n {
+        p = skip_pdf_ws(dict, p)
+        if p + 1 < n && dict[p] == '>' && dict[p + 1] == '>' { break }
+        if p >= n || dict[p] != '/' { break }
+        let ke = skip_name(dict, p)
+        let val_start = skip_pdf_ws(dict, ke)
+        let val_end = skip_pdf_value(dict, val_start, 1) catch { Error.InvalidPdf { .. } | Error.LimitExceeded { .. } | Error.InvalidInput { .. } | Error.EmptyDocument | Error.NoActivePage => break }
+        if ke - p == key.len() && starts_at(dict, p, key) {
+            if parse_u64_at(dict, val_start) is .Some((obj_num, e1)) {
+                let p2 = skip_pdf_ws(dict, e1)
+                if parse_u64_at(dict, p2) is .Some((_, e2)) {
+                    let p3 = skip_pdf_ws(dict, e2)
+                    if p3 < val_end && dict[p3] == 'R' {
+                        return .Some(obj_num)
+                    }
+                }
+            }
+            return .None
+        }
+        p = val_end
+    }
+    .None
+}
+
+/// Returns the dict's `/Type` name value (without leading `/`), if present at top level.
+priv fn dict_top_name_eq(dict: [u8], key: [u8], expected: [u8]) -> bool {
+    let p = skip_pdf_ws(dict, 0)
+    if p + 1 >= dict.len() || dict[p] != '<' || dict[p + 1] != '<' { return false }
+    p += 2
+    let n = dict.len()
+    while p < n {
+        p = skip_pdf_ws(dict, p)
+        if p + 1 < n && dict[p] == '>' && dict[p + 1] == '>' { return false }
+        if p >= n || dict[p] != '/' { return false }
+        let ke = skip_name(dict, p)
+        let val_start = skip_pdf_ws(dict, ke)
+        let val_end = skip_pdf_value(dict, val_start, 1) catch { Error.InvalidPdf { .. } | Error.LimitExceeded { .. } | Error.InvalidInput { .. } | Error.EmptyDocument | Error.NoActivePage => return false }
+        if ke - p == key.len() && starts_at(dict, p, key) {
+            return val_end - val_start == expected.len() && starts_at(dict, val_start, expected)
+        }
+        p = val_end
+    }
+    false
+}
+
+/// Returns true if a top-level dictionary contains `key`.
+priv fn dict_has_key(dict: [u8], key: [u8]) -> bool {
+    let p = skip_pdf_ws(dict, 0)
+    if p + 1 >= dict.len() || dict[p] != '<' || dict[p + 1] != '<' { return false }
+    p += 2
+    let n = dict.len()
+    while p < n {
+        p = skip_pdf_ws(dict, p)
+        if p + 1 < n && dict[p] == '>' && dict[p + 1] == '>' { return false }
+        if p >= n || dict[p] != '/' { return false }
+        let ke = skip_name(dict, p)
+        let val_end = skip_pdf_value(dict, ke, 1) catch { Error.InvalidPdf { .. } | Error.LimitExceeded { .. } | Error.InvalidInput { .. } | Error.EmptyDocument | Error.NoActivePage => return false }
+        if ke - p == key.len() && starts_at(dict, p, key) {
+            return true
+        }
+        p = val_end
+    }
+    false
+}
+
+/// Rebuilds a top-level PDF dictionary, dropping every key listed in `remove_keys` and
+/// optionally appending raw `extra_entries` bytes before the closing `>>`.
+priv fn rewrite_top_dict(dict: [u8], remove_keys: [str], extra_entries: [u8]) -> Vec<u8> fails { Error } {
+    let p = skip_pdf_ws(dict, 0)
+    if p + 1 >= dict.len() || dict[p] != '<' || dict[p + 1] != '<' {
+        fail .InvalidPdf { msg: "expected dictionary '<<'" }
+    }
+    p += 2
+    let out = std.bytes.Bytes.with_capacity(dict.len() + extra_entries.len() + 16)
+    out.push_str("<<")
+    let n = dict.len()
+    while p < n {
+        p = skip_pdf_ws(dict, p)
+        if p + 1 < n && dict[p] == '>' && dict[p + 1] == '>' {
+            if extra_entries.len() > 0 {
+                out.push_byte(' ')
+                out.push_bytes(extra_entries)
+            }
+            out.push_str(" >>")
+            return std.bytes.Bytes.into_vec(move out)
+        }
+        if p >= n || dict[p] != '/' {
+            fail .InvalidPdf { msg: "expected dictionary key name while rewriting" }
+        }
+        let ke = skip_name(dict, p)
+        let val_start = skip_pdf_ws(dict, ke)
+        let val_end = skip_pdf_value(dict, val_start, 1)?
+        let drop = false
+        for rk in remove_keys {
+            let rkb = std.bytes.of_str(rk)
+            if ke - p == rkb.len() && starts_at(dict, p, rkb.view_of()) {
+                drop = true
+            }
+        }
+        if !drop {
+            out.push_byte(' ')
+            out.push_bytes(dict[p..ke])
+            out.push_byte(' ')
+            out.push_bytes(dict[val_start..val_end])
+        }
+        p = val_end
+    }
+    fail .InvalidPdf { msg: "unterminated dictionary while rewriting" }
+}
+
+priv fn find_endstream(src: [u8], stream_data_start: u64, direct_len: Option<u64>) -> u64 fails { Error } {
+    let n = src.len()
+    if direct_len is .Some(slen) {
+        if stream_data_start <= n && slen <= n - stream_data_start {
+            let after = skip_pdf_ws(src, stream_data_start + slen)
+            if starts_at(src, after, b"endstream") {
+                return after + 9
+            }
+        }
+    }
+    // Fallback: scan for `endstream` token boundary.
+    let i = stream_data_start
+    while i + 9 <= n {
+        if starts_at(src, i, b"endstream") {
+            let before_ok = i == stream_data_start || is_pdf_ws(src[i - 1])
+            let after_ok = i + 9 >= n || is_pdf_ws(src[i + 9]) || is_pdf_delim(src[i + 9])
+            if before_ok && after_ok {
+                return i + 9
+            }
+        }
+        i += 1
+    }
+    fail .InvalidPdf { msg: "missing endstream marker" }
+}
+
+priv fn find_endobj(src: [u8], pos: u64) -> u64 fails { Error } {
+    let i = pos
+    let n = src.len()
+    while i + 6 <= n {
+        if starts_at(src, i, b"endobj") {
+            let before_ok = i == 0 || is_pdf_ws(src[i - 1]) || is_pdf_delim(src[i - 1])
+            let after_ok = i + 6 >= n || is_pdf_ws(src[i + 6]) || is_pdf_delim(src[i + 6])
+            if before_ok && after_ok {
+                return i
+            }
+        }
+        i += 1
+    }
+    fail .InvalidPdf { msg: "missing endobj marker" }
+}
+
+priv fn find_last_trailer_dict(src: [u8]) -> Option<Vec<u8>> {
+    let n = src.len()
+    let found: Option<Vec<u8>> = .None
+    let i: u64 = 0
+    while i + 7 <= n {
+        if starts_at(src, i, b"trailer") {
+            let before_ok = i == 0 || is_pdf_ws(src[i - 1])
+            let after = i + 7
+            let after_ok = after >= n || is_pdf_ws(src[after]) || src[after] == '<'
+            if before_ok && after_ok {
+                let dstart = skip_pdf_ws(src, after)
+                if dstart + 1 < n && src[dstart] == '<' && src[dstart + 1] == '<' {
+                    let dend = skip_pdf_value(src, dstart, 0) catch { Error.InvalidPdf { .. } | Error.LimitExceeded { .. } | Error.InvalidInput { .. } | Error.EmptyDocument | Error.NoActivePage => { i += 7; continue } }
+                    let v: Vec<u8> = Vec.with_capacity(dend - dstart)
+                    for b in src[dstart..dend] { v.push(b) }
+                    found = .Some(v)
+                    i = dend
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn copy_slice(src: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src { v.push(b) }
+    v
+}
+
+/// Parses a PDF byte buffer into its header, latest indirect objects (preserving streams
+/// verbatim), and trailer dictionary.
+priv fn parse_raw_pdf(src: [u8]) -> ParsedRawPdf fails { Error } {
+    if src.len() > MAX_PDF_BYTES {
+        fail .LimitExceeded { what: "PDF input size" }
+    }
+    if src.len() < 8 || !starts_at(src, 0, b"%PDF-") {
+        fail .InvalidPdf { msg: "missing %PDF- header" }
+    }
+    // Preserve header up through first line (and optional binary comment line).
+    let n = src.len()
+    let h_end: u64 = 0
+    while h_end < n && src[h_end] != '\n' && src[h_end] != '\r' {
+        h_end += 1
+    }
+    if h_end < n && src[h_end] == '\r' { h_end += 1 }
+    if h_end < n && src[h_end] == '\n' { h_end += 1 }
+    if h_end < n && src[h_end] == '%' {
+        let next_nl = h_end
+        while next_nl < n && src[next_nl] != '\n' && src[next_nl] != '\r' {
+            next_nl += 1
+        }
+        if next_nl < n && src[next_nl] == '\r' { next_nl += 1 }
+        if next_nl < n && src[next_nl] == '\n' { next_nl += 1 }
+        // Keep the second line if it contains non-ASCII binary marker bytes.
+        let has_high = false
+        for bi in h_end..next_nl {
+            if src[bi] >= 0x80 { has_high = true }
+        }
+        if has_high { h_end = next_nl }
+    }
+    let header = copy_slice(src[0..h_end])
+
+    let objs: Vec<RawObj> = Vec.new()
+    let num_to_idx: Map<u64, u64> = Map.new()
+    let pos: u64 = h_end
+    let xref_stream_trailer: Option<Vec<u8>> = .None
+
+    while pos < n {
+        // An indirect object header starts at start-of-line (or after whitespace): `N G obj`.
+        let at_line_start = pos == 0 || src[pos - 1] == '\n' || src[pos - 1] == '\r'
+        if at_line_start {
+            let p = pos
+            while p < n && (src[p] == ' ' || src[p] == '\t') { p += 1 }
+            if parse_u64_at(src, p) is .Some((obj_num, e1)) {
+                let p2 = e1
+                while p2 < n && (src[p2] == ' ' || src[p2] == '\t') { p2 += 1 }
+                if p2 > e1 {
+                    if parse_u64_at(src, p2) is .Some((obj_gen, e2)) {
+                        let p3 = e2
+                        while p3 < n && (src[p3] == ' ' || src[p3] == '\t') { p3 += 1 }
+                        if p3 > e2 && starts_at(src, p3, b"obj") {
+                            let after_obj = p3 + 3
+                            if after_obj < n && (is_pdf_ws(src[after_obj]) || is_pdf_delim(src[after_obj])) {
+                                if objs.len() >= MAX_OBJECTS {
+                                    fail .LimitExceeded { what: "PDF object count" }
+                                }
+                                let body_start = skip_pdf_ws(src, after_obj)
+                                let is_dict = body_start + 1 < n && src[body_start] == '<' && src[body_start + 1] == '<'
+                                let dict_rel_start: u64 = 0
+                                let dict_rel_end: u64 = 0
+                                let is_stream = false
+                                let stream_rel_start: u64 = 0
+                                let stream_rel_end: u64 = 0
+                                let body_end: u64 = body_start
+
+                                if is_dict {
+                                    let d_end = skip_pdf_value(src, body_start, 0)?
+                                    dict_rel_start = 0
+                                    dict_rel_end = d_end - body_start
+                                    let dict_slice = src[body_start..d_end]
+                                    if dict_has_key(dict_slice, b"/Encrypt") {
+                                        fail .InvalidPdf { msg: "encrypted PDFs are not supported" }
+                                    }
+                                    let after_d = skip_pdf_ws(src, d_end)
+                                    if starts_at(src, after_d, b"stream") {
+                                        let kw_end = after_d + 6
+                                        let data_start = kw_end
+                                        if data_start < n && src[data_start] == '\r' { data_start += 1 }
+                                        if data_start < n && src[data_start] == '\n' { data_start += 1 }
+                                        let direct_len = read_direct_length(dict_slice)
+                                        let es_end = find_endstream(src, data_start, direct_len)?
+                                        let endobj_pos = find_endobj(src, es_end)?
+                                        is_stream = true
+                                        stream_rel_start = data_start - body_start
+                                        stream_rel_end = (es_end - 9) - body_start
+                                        body_end = endobj_pos
+                                        if dict_top_name_eq(dict_slice, b"/Type", b"/XRef") {
+                                            xref_stream_trailer = .Some(copy_slice(dict_slice))
+                                        }
+                                    } else {
+                                        body_end = find_endobj(src, d_end)?
+                                    }
+                                } else {
+                                    body_end = find_endobj(src, body_start)?
+                                }
+
+                                let raw_body = copy_slice(src[body_start..body_end])
+                                let obj = RawObj {
+                                    num: obj_num,
+                                    gen: obj_gen,
+                                    body: raw_body,
+                                    is_stream,
+                                    dict_start: dict_rel_start,
+                                    dict_end: dict_rel_end,
+                                    stream_start: stream_rel_start,
+                                    stream_end: stream_rel_end,
+                                }
+                                // Keep latest revision when incremental updates redefine an object.
+                                if num_to_idx.lookup(obj_num) is .Some(existing_idx) {
+                                    objs[existing_idx] = obj
+                                } else {
+                                    num_to_idx.insert(obj_num, objs.len())
+                                    objs.push(obj)
+                                }
+                                pos = body_end + 6
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Advance to next line.
+        while pos < n && src[pos] != '\n' && src[pos] != '\r' {
+            pos += 1
+        }
+        if pos < n && src[pos] == '\r' { pos += 1 }
+        if pos < n && src[pos] == '\n' { pos += 1 }
+    }
+
+    if objs.len() == 0 {
+        fail .InvalidPdf { msg: "no indirect objects found in PDF" }
+    }
+
+    let trailer_dict = match find_last_trailer_dict(src) {
+        .Some(td) => td,
+        .None => match xref_stream_trailer {
+            .Some(xt) => xt,
+            .None => fail .InvalidPdf { msg: "missing trailer dictionary" },
+        },
+    }
+    if dict_has_key(trailer_dict.view_of(), b"/Encrypt") {
+        fail .InvalidPdf { msg: "encrypted PDFs are not supported" }
+    }
+
+    ParsedRawPdf { header, objs, trailer_dict }
+}
+
+/// Emits objects sorted by object number with a freshly computed classic `xref` table.
+priv fn emit_raw_pdf(parsed: ParsedRawPdf, drop_trailer_keys: [str], skip_nums: [u64]) -> Vec<u8> fails { Error } {
+    let max_num: u64 = 0
+    let live_indices: Vec<u64> = Vec.with_capacity(parsed.objs.len())
+    for idx in 0..parsed.objs.len() {
+        let obj = parsed.objs[idx]
+        let skipped = false
+        for sn in skip_nums {
+            if obj.num == sn { skipped = true }
+        }
+        // Never emit stale XRef stream objects since we emit a fresh classic xref table.
+        if !skipped && obj.dict_end > obj.dict_start {
+            let dslice = obj.body[obj.dict_start..obj.dict_end]
+            if dict_top_name_eq(dslice, b"/Type", b"/XRef") {
+                skipped = true
+            }
+        }
+        if !skipped {
+            if obj.num > max_num { max_num = obj.num }
+            live_indices.push(idx)
+        }
+    }
+    if max_num == 0 {
+        fail .InvalidPdf { msg: "no live objects remaining in PDF" }
+    }
+    let table_size = max_num + 1
+    let used: Vec<bool> = Vec.with_capacity(table_size)
+    let offsets: Vec<u64> = Vec.with_capacity(table_size)
+    let gens: Vec<u64> = Vec.with_capacity(table_size)
+    for _ in 0..table_size {
+        used.push(false)
+        offsets.push(0)
+        gens.push(0)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_bytes(parsed.header.view_of())
+
+    for idx in live_indices.view_of() {
+        let obj = parsed.objs[idx]
+        offsets[obj.num] = out.len()
+        gens[obj.num] = obj.gen
+        used[obj.num] = true
+        out.push_u64(obj.num)
+        out.push_byte(' ')
+        out.push_u64(obj.gen)
+        out.push_str(" obj\n")
+        out.push_bytes(obj.body.view_of())
+        if obj.body.len() == 0 || obj.body[obj.body.len() - 1] != '\n' {
+            out.push_byte('\n')
+        }
+        out.push_str("endobj\n")
+    }
+
+    // Build fresh trailer dictionary keeping only safe keys (updated /Size).
+    let extra = std.bytes.Bytes.new()
+    extra.push_str("/Size ")
+    extra.push_u64(table_size)
+    let trailer_out = rewrite_top_dict(parsed.trailer_dict.view_of(), drop_trailer_keys, extra.view_of())?
+
+    let xref_offset = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(table_size)
+    out.push_str("\n0000000000 65535 f \n")
+    for id in 1..table_size {
+        if used[id] {
+            push_u64_padded10(mut out, offsets[id])
+            out.push_byte(' ')
+            let g = gens[id]
+            // Format 5-digit generation number.
+            let gbuf: [u8; 5] = ['0'; 5]
+            let gi: u64 = 5
+            while gi > 0 {
+                gi -= 1
+                gbuf[gi] = '0' + (g % 10).to_u8()
+                g = g / 10
+            }
+            out.push_bytes(gbuf)
+            out.push_str(" n \n")
+        } else {
+            out.push_str("0000000000 65535 f \n")
+        }
+    }
+
+    out.push_str("trailer\n")
+    out.push_bytes(trailer_out.view_of())
+    out.push_str("\nstartxref\n")
+    out.push_u64(xref_offset)
+    out.push_str("\n%%EOF\n")
+
+    if out.len() > MAX_PDF_BYTES {
+        fail .LimitExceeded { what: "output PDF size" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Losslessly updates `/MediaBox` and `/CropBox` on every `/Type /Page` object in `pdf_bytes`
+/// without rasterizing vector graphics, fonts, or barcodes.
+pub fn crop_pdf_mediabox_lossless(
+    pdf_bytes: [u8],
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) -> Vec<u8> fails { Error } {
+    if !is_finite(x0) || !is_finite(y0) || !is_finite(x1) || !is_finite(y1) || x1 <= x0 || y1 <= y0 {
+        fail .InvalidInput { msg: "crop box coordinates must be finite with x1 > x0 and y1 > y0" }
+    }
+    let parsed = parse_raw_pdf(pdf_bytes)?
+    let box_bytes = std.bytes.Bytes.new()
+    box_bytes.push_str("/MediaBox [")
+    push_f64(mut box_bytes, x0)
+    box_bytes.push_byte(' ')
+    push_f64(mut box_bytes, y0)
+    box_bytes.push_byte(' ')
+    push_f64(mut box_bytes, x1)
+    box_bytes.push_byte(' ')
+    push_f64(mut box_bytes, y1)
+    box_bytes.push_str("] /CropBox [")
+    push_f64(mut box_bytes, x0)
+    box_bytes.push_byte(' ')
+    push_f64(mut box_bytes, y0)
+    box_bytes.push_byte(' ')
+    push_f64(mut box_bytes, x1)
+    box_bytes.push_byte(' ')
+    push_f64(mut box_bytes, y1)
+    box_bytes.push_byte(']')
+
+    let modified_pages: u64 = 0
+    for i in 0..parsed.objs.len() {
+        let obj = parsed.objs[i]
+        if !obj.is_stream && obj.dict_end > obj.dict_start {
+            let dslice = obj.body[obj.dict_start..obj.dict_end]
+            if dict_top_name_eq(dslice, b"/Type", b"/Page") {
+                let new_dict = rewrite_top_dict(
+                    dslice,
+                    ["/MediaBox", "/CropBox"],
+                    box_bytes.view_of(),
+                )?
+                let tail = copy_slice(obj.body[obj.dict_end..obj.body.len()])
+                let merged = std.bytes.Bytes.with_capacity(new_dict.len() + tail.len())
+                merged.push_bytes(new_dict.view_of())
+                merged.push_bytes(tail.view_of())
+                parsed.objs[i].body = std.bytes.Bytes.into_vec(move merged)
+                parsed.objs[i].dict_start = 0
+                parsed.objs[i].dict_end = new_dict.len()
+                modified_pages += 1
+            }
+        }
+    }
+    if modified_pages == 0 {
+        fail .InvalidPdf { msg: "no uncompressed /Type /Page objects found to crop" }
+    }
+
+    let drop_trailer = ["/Size", "/Prev", "/XRefStm", "/Type", "/W", "/Index", "/Length", "/Filter", "/DecodeParms"]
+    let empty_skips: [u64; 0] = []
+    emit_raw_pdf(parsed, drop_trailer, empty_skips)?
+}
+
+/// Strips `/Author`, `/Creator`, `/Producer`, `/Title`, `/Subject`, and `/Keywords` from
+/// the PDF `/Info` dictionary and removes XMP `/Metadata` references and XML blocks.
+pub fn strip_pdf_metadata(pdf_bytes: [u8]) -> Vec<u8> fails { Error } {
+    let parsed = parse_raw_pdf(pdf_bytes)?
+    let info_num_opt = find_indirect_ref_in_dict(parsed.trailer_dict.view_of(), b"/Info")
+    let skip_nums: Vec<u64> = Vec.new()
+    let meta_keys = ["/Author", "/Creator", "/Producer", "/Title", "/Subject", "/Keywords"]
+    let drop_info_from_trailer = false
+
+    for i in 0..parsed.objs.len() {
+        let obj = parsed.objs[i]
+        let is_xmp_obj = false
+        if obj.dict_end > obj.dict_start {
+            let dslice = obj.body[obj.dict_start..obj.dict_end]
+            if dict_top_name_eq(dslice, b"/Type", b"/Metadata") || dict_top_name_eq(dslice, b"/Subtype", b"/XML") {
+                is_xmp_obj = true
+            }
+            if !is_xmp_obj && obj.is_stream && obj.stream_end > obj.stream_start {
+                let sslice = obj.body[obj.stream_start..obj.stream_end]
+                if contains_bytes(sslice, b"<?xpacket") || contains_bytes(sslice, b"xmpmeta") {
+                    is_xmp_obj = true
+                }
+            }
+        }
+        if is_xmp_obj {
+            skip_nums.push(obj.num)
+            continue
+        }
+
+        if !obj.is_stream && obj.dict_end > obj.dict_start {
+            let dslice = obj.body[obj.dict_start..obj.dict_end]
+            let is_info_obj = match info_num_opt {
+                .Some(inum) => obj.num == inum,
+                .None => false,
+            }
+            if is_info_obj {
+                let cleaned = rewrite_top_dict(dslice, meta_keys, [])?
+                // If Info dict became empty (`<< >>`), skip it completely and drop `/Info` ref.
+                if cleaned.len() <= 5 {
+                    skip_nums.push(obj.num)
+                    drop_info_from_trailer = true
+                } else {
+                    parsed.objs[i].body = cleaned
+                    parsed.objs[i].dict_start = 0
+                    parsed.objs[i].dict_end = parsed.objs[i].body.len()
+                }
+            } else if dict_has_key(dslice, b"/Metadata") {
+                let cleaned = rewrite_top_dict(dslice, ["/Metadata"], [])?
+                let tail = copy_slice(obj.body[obj.dict_end..obj.body.len()])
+                let merged = std.bytes.Bytes.with_capacity(cleaned.len() + tail.len())
+                merged.push_bytes(cleaned.view_of())
+                merged.push_bytes(tail.view_of())
+                parsed.objs[i].body = std.bytes.Bytes.into_vec(move merged)
+                parsed.objs[i].dict_start = 0
+                parsed.objs[i].dict_end = cleaned.len()
+            }
+        }
+    }
+
+    if drop_info_from_trailer {
+        let drop_trailer = ["/Size", "/Prev", "/XRefStm", "/Type", "/W", "/Index", "/Length", "/Filter", "/DecodeParms", "/Info"]
+        emit_raw_pdf(parsed, drop_trailer, skip_nums.view_of())?
+    } else {
+        let drop_trailer = ["/Size", "/Prev", "/XRefStm", "/Type", "/W", "/Index", "/Length", "/Filter", "/DecodeParms"]
+        emit_raw_pdf(parsed, drop_trailer, skip_nums.view_of())?
+    }
+}
