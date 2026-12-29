@@ -1,5 +1,7 @@
 # blood-pdf-write
 
+[![BloodPkg](https://bloodpkg.org/badge/tedin7/blood-pdf-write.svg)](https://bloodpkg.org/pkg/tedin7/blood-pdf-write/)
+
 Pure-Blood PDF 1.7 vector generator, lossless `MediaBox`/`CropBox` cropper, metadata/XMP stripper, and `/ToUnicode` CMap decoder.
 
 **Pure core:** `caps: []` · zero `unsafe` · zero FFI · deterministic byte-for-byte output.
