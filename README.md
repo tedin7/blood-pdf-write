@@ -2,6 +2,8 @@
 
 [![BloodPkg](https://bloodpkg.org/badge/tedin7/blood-pdf-write.svg)](https://bloodpkg.org/pkg/tedin7/blood-pdf-write/)
 
+[![CI](https://github.com/tedin7/blood-pdf-write/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/blood-pdf-write/actions/workflows/ci.yml) &nbsp; [Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
+
 Pure-Blood PDF 1.7 vector generator, lossless `MediaBox`/`CropBox` cropper, metadata/XMP stripper, and `/ToUnicode` CMap decoder.
 
 **Pure core:** `caps: []` · zero `unsafe` · zero FFI · deterministic byte-for-byte output.

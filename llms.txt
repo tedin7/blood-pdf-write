@@ -1,0 +1,37 @@
+# blood-pdf-write
+
+> Pure-Blood PDF 1.7 vector generator, lossless MediaBox/CropBox cropper, metadata/XMP stripper, and /ToUnicode CMap decoder (plus WebAssembly cdylib).
+
+## Install
+
+- `blood pkg add github:tedin7/blood-pdf-write@v0.2.0 --name pdf_write`
+- Repository: https://github.com/tedin7/blood-pdf-write
+- Package name: `pdf_write`
+- Capabilities: caps: [] (zero unsafe, zero FFI, deterministic byte output, SipHash SecureMap; optional wasm_pdf_write cdylib)
+- Toolchain verified: Blood 0.0.28
+
+## What It Does
+
+- Zero-capability (`caps: []`), deterministic byte-for-byte PDF 1.7 generator with classic 20-byte `xref` tables.
+- Lossless shipping-label cropping (A4 -> 10×15 cm) with rotation and optional trailing receipt drop.
+- Metadata/XMP stripping, `/ToUnicode` CMap decoding, and standalone `wasm_pdf_write` `cdylib`.
+
+## Key API
+
+- `PdfDoc` — `new`, `add_a4_page`, `draw_text*`, `draw_rect*`, `fill_rect`, `draw_line*`, `draw_table`, `embed_jpeg`, `embed_rgb_image`, `draw_image_ref`, `to_bytes`.
+- `crop_pdf_mediabox_lossless` / `crop_pdf_mediabox_with_options` — non-rasterizing page cropping & rotation.
+- `strip_pdf_metadata` — removes `/Info` fields and XMP metadata objects.
+- `parse_tounicode_cmap` — `/ToUnicode` CMap parser and UTF-16BE decoder.
+
+## Verification
+
+- `blood check --all-errors`, `blood lint`, `BLOOD_NO_VERDICT_CACHE=1 blood test`
+
+## Docs & Onboarding
+
+- [README](README.md): Overview, examples, and limits
+- [JOIN.md](JOIN.md): One-line coding-agent prompt and contributor quickstart
+- [docs/ROADMAP.md](docs/ROADMAP.md): Current capabilities and planned expansion
+- [CONTRIBUTING.md](CONTRIBUTING.md): Project layout, local checks, and PR checklist
+- [Issues](https://github.com/tedin7/blood-pdf-write/issues): Scoped `good first issue` and `help wanted` tasks
+- [Discussions](https://github.com/tedin7/blood-pdf-write/discussions): Design ideas and questions
