@@ -20,6 +20,15 @@
 
 Pure-Blood PDF 1.7 vector generator, lossless `MediaBox`/`CropBox` cropper, metadata/XMP stripper, and `/ToUnicode` CMap decoder.
 
+<p align="center">
+  <a href="https://tedin7.github.io/torchio/">
+    <picture>
+      <source srcset="site/demo.webp" type="image/webp">
+      <img src="site/headline.png" width="800" alt="torchio live demo preview">
+    </picture>
+  </a>
+</p>
+
 **Pure core:** `caps: []` · zero `unsafe` · zero FFI · deterministic byte-for-byte output.
 
 An optional WebAssembly/C-ABI wrapper package lives under [`wasm/`](wasm/) (`wasm_pdf_write`, `ffi: Ffi { symbols: ["pdf_*"] }`, `caps: []`).
