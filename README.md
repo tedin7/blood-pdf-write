@@ -1,8 +1,22 @@
-# torchio
+<p align="center">
+  <a href="https://tedin7.github.io/torchio/">
+    <img src="site/headline.png" alt="torchio — Letterpress &amp; Precision PDF 1.7 Press" width="838">
+  </a>
+</p>
 
-[![BloodPkg](https://bloodpkg.org/badge/tedin7/torchio.svg)](https://bloodpkg.org/pkg/tedin7/torchio/)
+<p align="center">
+  <a href="https://github.com/tedin7/torchio/actions/workflows/ci.yml"><img src="https://github.com/tedin7/torchio/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://bloodpkg.org/pkg/tedin7/torchio/"><img src="https://bloodpkg.org/badge/tedin7/torchio.svg" alt="BloodPkg"></a>
+</p>
 
-[![CI](https://github.com/tedin7/torchio/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/torchio/actions/workflows/ci.yml) &nbsp; [Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
+<p align="center">
+  <a href="https://tedin7.github.io/torchio/"><strong>Live PDF Press</strong></a> ·
+  <a href="docs/ROADMAP.md">Roadmap</a> ·
+  <a href="JOIN.md">Join with an agent</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="llms.txt">llms.txt</a>
+</p>
 
 Pure-Blood PDF 1.7 vector generator, lossless `MediaBox`/`CropBox` cropper, metadata/XMP stripper, and `/ToUnicode` CMap decoder.
 
@@ -18,6 +32,12 @@ An optional WebAssembly/C-ABI wrapper package lives under [`wasm/`](wasm/) (`was
 blood pkg add github:tedin7/torchio@v0.2.0 --name pdf_write
 ```
 
+Agent skill:
+
+```sh
+npx skills add tedin7/torchio
+```
+
 Or in `package.blood`:
 
 ```blood
@@ -29,7 +49,16 @@ Package {
 }
 ```
 
-`pdf_write` declares `caps: []` and requires no grants or FFI permissions.
+## You need | You write
+
+| You need | You write |
+| --- | --- |
+| Create A4 or 10×15 cm thermal PDF | `let d = pdf_write.PdfDoc.new(); pdf_write.add_a6_page(mut d)?;` |
+| Draw WinAnsi UTF-8 text (`€`, accents) | `pdf_write.draw_text(mut d, 40.0, 790.0, 14.0, .HelveticaBold, "Fattura — € 120")?` |
+| Lossless A4 → 10×15 cm label crop | `pdf_write.crop_pdf_mediabox_lossless(pdf, x0, y0, x1, y1)?` |
+| Rotate 90° & drop trailing receipt page | `pdf_write.crop_pdf_mediabox_with_options(pdf, x0, y0, x1, y1, 90, true)?` |
+| Strip `/Info` & XMP XML streams | `pdf_write.strip_pdf_metadata(pdf)?` |
+| Decode `/ToUnicode` CMap hex text | `let c = pdf_write.parse_tounicode_cmap(b)?; pdf_write.decode_hex_string(c, hex)?` |
 
 ## Features
 
@@ -91,6 +120,14 @@ Exported C-ABI symbols (caller-owned output buffer, returning byte count or nega
 - `pdf_tounicode_decode_hex(cmap_bytes, hex_bytes, mut out) -> i64`
 
 Error codes: `-1` invalid input/PDF, `-2` output buffer too small, `-3` limit exceeded.
+
+## Help build it
+
+```text
+Clone https://github.com/tedin7/torchio and read JOIN.md, AGENTS.md, and docs/ROADMAP.md.
+Pick an open issue on GitHub, keep src/ caps: [] and zero unsafe,
+verify with blood check && blood test --release && blood lint, and open a PR.
+```
 
 ## Development
 
