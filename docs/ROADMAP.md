@@ -1,4 +1,4 @@
-# Roadmap — `blood-pdf-write`
+# Roadmap — `torchio`
 
 > Pure-Blood PDF 1.7 vector generator, lossless MediaBox/CropBox cropper, metadata/XMP stripper, and /ToUnicode CMap decoder (plus WebAssembly cdylib).
 
@@ -38,6 +38,6 @@
 
 ## Contributing to This Roadmap
 
-- Pick a scoped task from [open issues](https://github.com/tedin7/blood-pdf-write/issues) or start a thread in [Discussions](https://github.com/tedin7/blood-pdf-write/discussions).
+- Pick a scoped task from [open issues](https://github.com/tedin7/torchio/issues) or start a thread in [Discussions](https://github.com/tedin7/torchio/discussions).
 - Coding agents can start immediately via [`JOIN.md`](../JOIN.md).
 - See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for local check, lint, and test steps.

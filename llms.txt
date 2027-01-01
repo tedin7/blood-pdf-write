@@ -1,11 +1,11 @@
-# blood-pdf-write
+# torchio
 
 > Pure-Blood PDF 1.7 vector generator, lossless MediaBox/CropBox cropper, metadata/XMP stripper, and /ToUnicode CMap decoder (plus WebAssembly cdylib).
 
 ## Install
 
-- `blood pkg add github:tedin7/blood-pdf-write@v0.2.0 --name pdf_write`
-- Repository: https://github.com/tedin7/blood-pdf-write
+- `blood pkg add github:tedin7/torchio@v0.2.0 --name pdf_write`
+- Repository: https://github.com/tedin7/torchio
 - Package name: `pdf_write`
 - Capabilities: caps: [] (zero unsafe, zero FFI, deterministic byte output, SipHash SecureMap; optional wasm_pdf_write cdylib)
 - Toolchain verified: Blood 0.0.28
@@ -33,5 +33,5 @@
 - [JOIN.md](JOIN.md): One-line coding-agent prompt and contributor quickstart
 - [docs/ROADMAP.md](docs/ROADMAP.md): Current capabilities and planned expansion
 - [CONTRIBUTING.md](CONTRIBUTING.md): Project layout, local checks, and PR checklist
-- [Issues](https://github.com/tedin7/blood-pdf-write/issues): Scoped `good first issue` and `help wanted` tasks
-- [Discussions](https://github.com/tedin7/blood-pdf-write/discussions): Design ideas and questions
+- [Issues](https://github.com/tedin7/torchio/issues): Scoped `good first issue` and `help wanted` tasks
+- [Discussions](https://github.com/tedin7/torchio/discussions): Design ideas and questions

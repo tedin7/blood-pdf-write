@@ -1,8 +1,8 @@
-# blood-pdf-write
+# torchio
 
-[![BloodPkg](https://bloodpkg.org/badge/tedin7/blood-pdf-write.svg)](https://bloodpkg.org/pkg/tedin7/blood-pdf-write/)
+[![BloodPkg](https://bloodpkg.org/badge/tedin7/torchio.svg)](https://bloodpkg.org/pkg/tedin7/torchio/)
 
-[![CI](https://github.com/tedin7/blood-pdf-write/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/blood-pdf-write/actions/workflows/ci.yml) &nbsp; [Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
+[![CI](https://github.com/tedin7/torchio/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/torchio/actions/workflows/ci.yml) &nbsp; [Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
 
 Pure-Blood PDF 1.7 vector generator, lossless `MediaBox`/`CropBox` cropper, metadata/XMP stripper, and `/ToUnicode` CMap decoder.
 
@@ -10,12 +10,12 @@ Pure-Blood PDF 1.7 vector generator, lossless `MediaBox`/`CropBox` cropper, meta
 
 An optional WebAssembly/C-ABI wrapper package lives under [`wasm/`](wasm/) (`wasm_pdf_write`, `ffi: Ffi { symbols: ["pdf_*"] }`, `caps: []`).
 
-> **Note:** `blood-pdf-write` is an independent project, not part of Blood.
+> **Note:** `torchio` is an independent project, not part of Blood.
 
 ## Install
 
 ```sh
-blood pkg add github:tedin7/blood-pdf-write@v0.2.0 --name pdf_write
+blood pkg add github:tedin7/torchio@v0.2.0 --name pdf_write
 ```
 
 Or in `package.blood`:
@@ -24,7 +24,7 @@ Or in `package.blood`:
 Package {
     name: "app"
     deps: [
-        Dep { name: "pdf_write", source: .Git { url: "https://github.com/tedin7/blood-pdf-write", tag: "v0.2.0" } }
+        Dep { name: "pdf_write", source: .Git { url: "https://github.com/tedin7/torchio", tag: "v0.2.0" } }
     ]
 }
 ```

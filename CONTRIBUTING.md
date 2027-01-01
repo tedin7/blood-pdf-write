@@ -1,6 +1,6 @@
-# Contributing to `blood-pdf-write`
+# Contributing to `torchio`
 
-Thanks for contributing to `blood-pdf-write`! Contributions from both humans and coding agents are welcome. For a fast agent-ready prompt, see [`JOIN.md`](JOIN.md).
+Thanks for contributing to `torchio`! Contributions from both humans and coding agents are welcome. For a fast agent-ready prompt, see [`JOIN.md`](JOIN.md).
 
 ## Requirements
 
